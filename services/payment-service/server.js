@@ -13,7 +13,6 @@ const { MercadoPagoConfig, Preference, Payment } = require('mercadopago');
 const jwt = require('jsonwebtoken');
 const cron = require('node-cron');
 
-
 const app = express();
 // Usamos express.json() y express.urlencoded() ya que bodyParser está deprecado en Express > 4.16
 app.use(cors());
@@ -21,11 +20,16 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser()); // <-- Usa el middleware
 
+// --- CONFIGURACIÓN DEL ROUTER PARA CONECTAR CON EL API GATEWAY ---
+// El Gateway redirige /api/payments/* hacia aquí, por lo que agrupamos todo en este Router
+const paymentRouter = express.Router();
+app.use('/api/payments', paymentRouter);
+
 // --- Inicialización de Servicios Externos ---
 const mpClient = new MercadoPagoConfig({ accessToken: process.env.MP_ACCESS_TOKEN });
 const payment = new Payment(mpClient);
 const preference = new Preference(mpClient);
-const resend = new (require('resend').Resend)(process.env.RESEND_API_KEY);
+const resend = process.env.RESEND_API_KEY ? new (require('resend').Resend)(process.env.RESEND_API_KEY) : null;
 
 // --- Nuevas Funciones Auxiliares ---
 
@@ -54,12 +58,6 @@ async function sendEmail(to, subject, html) {
     }
 }
 
-/**
- * Crea los planes por defecto en la base de datos si no existen.
- * Esta función se llama al iniciar el servidor.
- */
-
-
 // --- Conexión a Base de Datos ---
 const sequelize = new Sequelize(process.env.DATABASE_URL, {
     dialect: 'postgres',
@@ -69,19 +67,22 @@ const sequelize = new Sequelize(process.env.DATABASE_URL, {
 
 // --- Modelos de Datos ---
 
-// AÑADIDO: Se define el modelo User para establecer la relación
 const User = sequelize.define('User', {
     id: { type: DataTypes.UUID, primaryKey: true },
-}, { tableName: 'users', timestamps: false });
-
-// En services/payment-service/server.js
+}, { 
+    tableName: 'users', 
+    timestamps: false,
+    sync: false // <--- ¡AÑADE ESTO! Le prohíbe a este servicio alterar la tabla 'users'
+});
 
 const Plan = sequelize.define('Plan', {
     id: { type: DataTypes.UUID, defaultValue: UUIDV4, primaryKey: true },
     name: { type: DataTypes.STRING, allowNull: false, unique: true },
+    category: { type: DataTypes.STRING },
     timbres: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
     
     // --- Campos de Precio Detallados ---
+    price: { type: DataTypes.FLOAT, allowNull: false, defaultValue: 0 },
     price_monthly: { type: DataTypes.FLOAT, allowNull: false, defaultValue: 0 },
     price_annually: { type: DataTypes.FLOAT, allowNull: false, defaultValue: 0 },
     
@@ -90,6 +91,7 @@ const Plan = sequelize.define('Plan', {
     description: { type: DataTypes.TEXT },
     features: { type: DataTypes.JSONB }, // Ej. [{ "text": "Facturación automática", "icon": "receipt" }]
     isHighlighted: { type: DataTypes.BOOLEAN, defaultValue: false },
+    order: { type: DataTypes.INTEGER, defaultValue: 0 },
     
     // --- IDs de Mercado Pago por Ciclo ---
     mercadopagoId_monthly: { type: DataTypes.STRING },
@@ -97,7 +99,6 @@ const Plan = sequelize.define('Plan', {
     
     isActive: { type: DataTypes.BOOLEAN, defaultValue: true }
 }, { tableName: 'plans', timestamps: true });
-// En services/payment-service/server.js
 
 const PlanPurchase = sequelize.define('PlanPurchase', {
     id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
@@ -138,8 +139,8 @@ PlanPurchase.belongsTo(Plan, { foreignKey: 'planId' });
 // Una Compra de Plan pertenece a un Usuario
 User.hasMany(PlanPurchase, { foreignKey: 'userId' });
 PlanPurchase.belongsTo(User, { foreignKey: 'userId' });
+
 // --- Middleware de Autenticación ---
-// Extrae el ID de usuario del token JWT que el Gateway debe reenviar.
 const authenticateToken = async (req, res, next) => {
     // Usamos el logger profesional
     logger.info(`[Auth-Token] Iniciando validación para la ruta: ${req.originalUrl}`);
@@ -175,19 +176,24 @@ const authenticateToken = async (req, res, next) => {
     }
 };
 
+// --- Middleware para proteger rutas de administración ---
+const authenticateAdmin = (req, res, next) => {
+    if (req.user && req.user.role === 'Admin') {
+        next();
+    } else {
+        res.status(403).json({ success: false, message: 'Acceso denegado. Se requiere rol de administrador.' });
+    }
+};
 
+// Ruta base de estado para contenedores
 app.get('/health', (req, res) => {
   res.status(200).json({ status: 'ok' });
 });
 
-
-
-// --- Rutas del Servicio de Pagos ---
-
-// --- (en payment-service/server.js) ---
+// --- Rutas del Servicio de Pagos (Asignadas al paymentRouter) ---
 
 // GET /subscription-check - Endpoint INTERNO para que otros servicios validen un plan.
-app.get('/subscription-check', authenticateToken, async (req, res) => {
+paymentRouter.get('/subscription-check', authenticateToken, async (req, res) => {
     try {
         const activePurchase = await PlanPurchase.findOne({
             where: {
@@ -198,7 +204,6 @@ app.get('/subscription-check', authenticateToken, async (req, res) => {
         });
 
         if (!activePurchase) {
-            // El usuario no tiene un plan activo o está expirado.
             return res.status(403).json({ 
                 success: false, 
                 canCreate: false, 
@@ -206,8 +211,6 @@ app.get('/subscription-check', authenticateToken, async (req, res) => {
             });
         }
 
-        // Aquí puedes añadir lógica más compleja si quieres (ej. contar restaurantes)
-        // Por ahora, si tiene un plan activo, puede crear.
         res.status(200).json({ success: true, canCreate: true });
 
     } catch (error) {
@@ -217,11 +220,11 @@ app.get('/subscription-check', authenticateToken, async (req, res) => {
 });
 
 // GET /plans - Endpoint público para listar los planes disponibles
-app.get('/plans', async (req, res) => {
+paymentRouter.get('/plans', async (req, res) => {
     try {
         const plans = await Plan.findAll({ 
             where: { isActive: true },
-            order: [['price_annually', 'ASC']] // Ordena los planes del más barato al más caro
+            order: [['order', 'ASC'], ['price_monthly', 'ASC']]
         });
         res.status(200).json({ success: true, plans });
     } catch (error) {
@@ -231,12 +234,18 @@ app.get('/plans', async (req, res) => {
 });
 
 // POST /create-preference - Ruta protegida para crear una preferencia de pago
-app.post('/create-preference', authenticateToken, async (req, res) => {
-    const { planId, billingCycle, userId, payerInfo, origin } = req.body;
+paymentRouter.post('/create-preference', authenticateToken, async (req, res) => {
+    const { planId, billingCycle, origin } = req.body;
+    const userId = req.body.userId || req.user?.id;
+    const payerInfo = req.body.payerInfo || {
+        email: req.user?.email || 'cliente@nextmanager.com.mx',
+        name: req.user?.name || 'Cliente',
+        surname: ''
+    };
     const logPrefix = '[Payment-Service /create-preference]';
 
-    if (!planId || !billingCycle || !userId || !payerInfo) {
-        return res.status(400).json({ success: false, message: 'Faltan datos requeridos (planId, billingCycle, userId, payerInfo).' });
+    if (!planId || !billingCycle || !userId) {
+        return res.status(400).json({ success: false, message: 'Faltan datos requeridos (planId, billingCycle).' });
     }
 
     try {
@@ -266,16 +275,13 @@ app.post('/create-preference', authenticateToken, async (req, res) => {
             pending: `${process.env.CLIENT_URL_PROD}/payment-pending`
         };
         
-        // Define tus Deep Links para la app mobile (ej: nextmanager://)
         const mobileBackUrls = {
             success: 'nextmanager://payment/success',
             failure: 'nextmanager://payment/failure',
             pending: 'nextmanager://payment/pending'
         };
 
-        // Elige las URLs correctas basado en el origen de la petición
         const back_urls = (origin === 'mobile_app_onboarding') ? mobileBackUrls : webBackUrls;
-        // --- FIN DE LA LÓGICA DE URLs ---
 
         const preferenceData = {
             items: [{
@@ -290,7 +296,7 @@ app.post('/create-preference', authenticateToken, async (req, res) => {
                 name: payerInfo.name,
                 surname: payerInfo.surname
             },
-            back_urls: back_urls, // <-- URLs DINÁMICAS
+            back_urls: back_urls,
             auto_return: 'approved',
             notification_url: `${process.env.CLIENT_URL_PROD}/api/payments/webhook/mercadopago`,
             external_reference: purchase.id.toString(),
@@ -306,7 +312,7 @@ app.post('/create-preference', authenticateToken, async (req, res) => {
             success: true, 
             init_point: result.init_point, 
             preferenceId: result.id,
-            external_reference: purchase.id.toString() // <-- Devolvemos nuestro ID de compra
+            external_reference: purchase.id.toString()
         });
 
     } catch (error) {
@@ -315,7 +321,8 @@ app.post('/create-preference', authenticateToken, async (req, res) => {
     }
 });
 
-app.get('/purchase-status/:purchaseId', authenticateToken, async (req, res) => {
+// GET /purchase-status/:purchaseId - Obtener estado exacto de una compra
+paymentRouter.get('/purchase-status/:purchaseId', authenticateToken, async (req, res) => {
     const { purchaseId } = req.params;
     const userId = req.user.id;
     const logPrefix = `[Payment /purchase-status]`;
@@ -323,8 +330,6 @@ app.get('/purchase-status/:purchaseId', authenticateToken, async (req, res) => {
     logger.info(`${logPrefix} Solicitud para verificar estado de compra ${purchaseId} por usuario ${userId}`);
 
     try {
-        // 1. Buscamos la compra en la base de datos.
-        // Se añade la condición 'userId' para asegurar que un usuario solo pueda consultar SUS propias compras.
         const purchase = await PlanPurchase.findOne({
             where: {
                 id: purchaseId,
@@ -332,17 +337,15 @@ app.get('/purchase-status/:purchaseId', authenticateToken, async (req, res) => {
             }
         });
 
-        // 2. Si no se encuentra, es porque el ID es incorrecto o no le pertenece al usuario.
         if (!purchase) {
             logger.warn(`${logPrefix} Compra ${purchaseId} no encontrada o no pertenece al usuario ${userId}.`);
             return res.status(404).json({ success: false, message: 'Registro de compra no encontrado.' });
         }
 
-        // 3. Si se encuentra, devolvemos únicamente el estado actual.
         logger.info(`${logPrefix} Compra ${purchaseId} encontrada. Estado actual: ${purchase.status}.`);
         res.status(200).json({
             success: true,
-            status: purchase.status // Ej: 'pending_payment', 'active', 'rejected'
+            status: purchase.status
         });
 
     } catch (error) {
@@ -354,50 +357,36 @@ app.get('/purchase-status/:purchaseId', authenticateToken, async (req, res) => {
     }
 });
 
-// En services/payment-service/server.js
-
-app.post('/webhook/mercadopago', async (req, res) => {
+// POST /webhook/mercadopago - Webhook oficial para escuchar notificaciones de IPN
+paymentRouter.post('/webhook/mercadopago', async (req, res) => {
     const { type, data } = req.body;
 
-    // Solo nos interesan las notificaciones de tipo 'payment'
     if (type === 'payment') {
         try {
-            // 1. Obtenemos los detalles completos del pago desde la API de Mercado Pago
             const paymentDetails = await payment.get({ id: data.id });
             const purchaseId = parseInt(paymentDetails.external_reference, 10);
             
             const purchase = await PlanPurchase.findByPk(purchaseId);
             if (!purchase) {
                 console.warn(`[Webhook] Compra con ID ${purchaseId} no encontrada.`);
-                // Devolvemos 200 para que Mercado Pago no siga reintentando
                 return res.sendStatus(200);
             }
 
-            // 2. Verificamos si el pago fue aprobado y si la compra aún no está activa
             if (paymentDetails.status === 'approved' && purchase.status !== 'active') {
-                
-                // --- LÓGICA DE ASIGNACIÓN DE TIMBRES ---
-                // Buscamos el plan asociado a esta compra para saber cuántos timbres dar
                 const planDetails = await Plan.findByPk(purchase.planId);
                 if (!planDetails) {
                     console.error(`[Webhook] No se encontró el plan con ID ${purchase.planId} para la compra ${purchase.id}.`);
-                    // Devolvemos 500 para indicar un error de configuración interna
                     return res.sendStatus(500);
                 }
                 
                 const timbresToAllocate = planDetails.timbres;
                 console.log(`[Webhook] Plan "${planDetails.name}" activado. Asignando ${timbresToAllocate} timbres.`);
-                // --- FIN DE LA LÓGICA DE TIMBRES ---
 
-                // 3. Actualizamos el registro de la compra en nuestra base de datos
                 purchase.status = 'active';
                 purchase.paymentId = paymentDetails.id.toString();
                 purchase.purchaseDate = new Date();
-                
-                // Asignamos los timbres que le corresponden a esta compra
                 purchase.timbres_allocated = timbresToAllocate; 
                 
-                // Calculamos la fecha de expiración (ej. un año)
                 const expiration = new Date();
                 expiration.setFullYear(expiration.getFullYear() + 1);
                 purchase.expirationDate = expiration;
@@ -406,13 +395,12 @@ app.post('/webhook/mercadopago', async (req, res) => {
                 
                 console.log(`[Webhook] Compra ${purchase.id} para usuario ${purchase.userId} activada exitosamente.`);
 
-                // 4. (Opcional) Enviar correo de confirmación al cliente
                 const userEmail = paymentDetails.payer.email;
                 if (userEmail) {
                     const emailHtml = `<h1>¡Gracias por tu compra!</h1>
-                                     <p>Tu plan <strong>${planDetails.name}</strong> ha sido activado.</p>
-                                     <p>Se han añadido <strong>${timbresToAllocate} timbres</strong> a tu cuenta.</p>
-                                     <p>Estará vigente hasta el: ${purchase.expirationDate.toLocaleDateString('es-MX')}.</p>`;
+                                       <p>Tu plan <strong>${planDetails.name}</strong> ha sido activado.</p>
+                                       <p>Se han añadido <strong>${timbresToAllocate} timbres</strong> a tu cuenta.</p>
+                                       <p>Estará vigente hasta el: ${purchase.expirationDate.toLocaleDateString('es-MX')}.</p>`;
                     sendEmail(userEmail, 'Confirmación de tu plan en NextManager', emailHtml);
                 }
             } else {
@@ -420,18 +408,14 @@ app.post('/webhook/mercadopago', async (req, res) => {
             }
         } catch (error) {
             console.error('[Webhook] Error procesando notificación:', error);
-            // Devolvemos error 500 para que Mercado Pago reintente enviar la notificación
             return res.sendStatus(500);
         }
     }
-    
-    // Respondemos a Mercado Pago que la notificación fue recibida correctamente
     res.sendStatus(200);
 });
 
-
-// Endpoint interno para verificar y descontar un timbre
-app.post('/internal/use-stamp', async (req, res) => {
+// POST /internal/use-stamp - Descontar timbres fiscalizables
+paymentRouter.post('/internal/use-stamp', async (req, res) => {
     const { userId } = req.body;
 
     if (!userId) {
@@ -463,17 +447,17 @@ app.post('/internal/use-stamp', async (req, res) => {
     }
 });
 
-// GET /status - Ruta protegida para que un usuario vea su plan actual
-app.get('/status', authenticateToken, async (req, res) => {
+// GET /status - Ver estado del plan actual logueado
+paymentRouter.get('/status', authenticateToken, async (req, res) => {
     try {
         const activePurchase = await PlanPurchase.findOne({
             where: {
                 userId: req.user.id,
                 status: 'active',
-                expirationDate: { [Op.gt]: new Date() } // Solo planes activos y no expirados
+                expirationDate: { [Op.gt]: new Date() }
             },
-            include: Plan, // Incluye los detalles del plan
-            order: [['purchaseDate', 'DESC']] // El más reciente
+            include: Plan,
+            order: [['purchaseDate', 'DESC']]
         });
 
         if (!activePurchase) {
@@ -486,22 +470,8 @@ app.get('/status', authenticateToken, async (req, res) => {
     }
 });
 
-// --- Nuevos Endpoints ---
-
-/**
- * Middleware para proteger rutas de administración.
- * Verifica que el rol en el token JWT sea 'Admin'.
- */
-const authenticateAdmin = (req, res, next) => {
-    if (req.user && req.user.role === 'Admin') {
-        next();
-    } else {
-        res.status(403).json({ success: false, message: 'Acceso denegado. Se requiere rol de administrador.' });
-    }
-};
-
-// GET /history - Ruta protegida para que un usuario vea su historial de compras
-app.get('/history', authenticateToken, async (req, res) => {
+// GET /history - Historial de compras por usuario
+paymentRouter.get('/history', authenticateToken, async (req, res) => {
     try {
         const purchases = await PlanPurchase.findAll({
             where: { userId: req.user.id },
@@ -518,11 +488,10 @@ app.get('/history', authenticateToken, async (req, res) => {
     }
 });
 
-
 // --- Rutas de Administración ---
 
 // POST /admin/plans - Crea un nuevo plan
-app.post('/admin/plans', authenticateToken, authenticateAdmin, async (req, res) => {
+paymentRouter.post('/admin/plans', authenticateToken, authenticateAdmin, async (req, res) => {
     const { name, price, features, isActive } = req.body;
     try {
         const newPlan = await Plan.create({ name, price, features, isActive });
@@ -533,8 +502,8 @@ app.post('/admin/plans', authenticateToken, authenticateAdmin, async (req, res) 
     }
 });
 
-// PUT /admin/plans/:id - Actualiza un plan existente
-app.put('/admin/plans/:id', authenticateToken, authenticateAdmin, async (req, res) => {
+// PUT /admin/plans/:id - Actualizar plan existente
+paymentRouter.put('/admin/plans/:id', authenticateToken, authenticateAdmin, async (req, res) => {
     const { id } = req.params;
     const { name, price, features, isActive } = req.body;
     try {
@@ -554,15 +523,8 @@ app.put('/admin/plans/:id', authenticateToken, authenticateAdmin, async (req, re
     }
 });
 
-// GET /admin/purchases - Permite a un admin buscar compras por email de usuario
-app.get('/admin/purchases', authenticateToken, authenticateAdmin, async (req, res) => {
-    const { userEmail } = req.query;
-    if (!userEmail) return res.status(400).json({ success: false, message: 'Se requiere el parámetro "userEmail".' });
-    
-    // NOTA: Este endpoint requiere comunicación entre servicios o acceso a la tabla Users.
-    // Por ahora, asumimos que el frontend proporciona el `userId` después de buscarlo en el `auth-service`.
-    // La implementación ideal usaría gRPC o una llamada HTTP interna al `auth-service`.
-    // Versión simplificada:
+// GET /admin/purchases - Listar compras de un usuario por ID
+paymentRouter.get('/admin/purchases', authenticateToken, authenticateAdmin, async (req, res) => {
     const { userId } = req.query;
     if (!userId) return res.status(400).json({ success: false, message: 'Se requiere el parámetro "userId".' });
 
@@ -575,10 +537,8 @@ app.get('/admin/purchases', authenticateToken, authenticateAdmin, async (req, re
     }
 });
 
-
 // --- Arranque del Servidor (Versión Robusta) ---
 const PORT = process.env.PAYMENT_SERVICE_PORT || 4003;
-// Reemplaza la función startServer en cada servicio con esta versión
 
 const startServer = async () => {
     try {
@@ -586,19 +546,16 @@ const startServer = async () => {
         await sequelize.authenticate();
         console.log(`[Service] Conexión con la base de datos establecida exitosamente.`);
 
-        // 2. La sincronización de modelos se ha eliminado.
-        // El servicio ahora asume que las tablas ya existen y están correctas.
-        
-        // 3. Inicia el servidor Express para escuchar peticiones.
+        // 2. Inicia el servidor Express para escuchar peticiones.
         app.listen(PORT, () => {
-                logger.info(`🚀 Service escuchando en el puerto ${PORT}`);
+            logger.info(`🚀 Service escuchando en el puerto ${PORT}`);
         });
     } catch (error) {
-      logger.error('Error catastrófico al iniciar', { 
-    service: 'payment-service', // Identifica el servicio
-    error: error.message, 
-    stack: error.stack 
-});
+        logger.error('Error catastrófico al iniciar', { 
+            service: 'payment-service', 
+            error: error.message, 
+            stack: error.stack 
+        });
     }
 };
 

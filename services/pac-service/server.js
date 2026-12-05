@@ -29,7 +29,7 @@ const sequelize = new Sequelize(process.env.DATABASE_URL, {
     dialect: 'postgres',
     logging: false,
     dialectOptions: {
-      ssl: { require: false, rejectUnauthorized: false }
+      ssl: process.env.NODE_ENV === 'production' ? { require: true, rejectUnauthorized: false } : false
     }
 });
 
@@ -845,8 +845,9 @@ const startServer = async () => {
         await sequelize.authenticate();
         logger.info(`[PAC-Service] Conexión con la base de datos establecida exitosamente.`);
 
-        // 2. La sincronización de modelos se ha eliminado.
-        // El servicio ahora asume que las tablas ya existen y están correctas.
+        // 2. Sincronización de modelos reactivada temporalmente.
+        await sequelize.sync({ alter: true });
+        logger.info(`[PAC-Service] Tablas sincronizadas con la base de datos.`);
         
         // 3. Inicia el servidor Express para escuchar peticiones.
         app.listen(PORT, () => {

@@ -19,14 +19,18 @@ const passport = require('passport');
 const GoogleStrategy = require('passport-google-oauth20').Strategy;
 const redis = require('redis'); // <-- Asegúrate de que esta línea esté
 const cookieParser = require('cookie-parser');
+const { sendPushNotification } = require('./utils/pushNotifier'); // Ajusta la ruta relativa si es necesario
 
 
-
-const app = express();
+const app = express()   ;
 app.use(cors());
 app.use(bodyParser.json());
 app.use(cookieParser()); // Usa el middleware
 
+// --- CONFIGURACIÓN DEL ROUTER PARA CONECTAR CON EL API GATEWAY ---
+// El Gateway redirige /api/auth/* hacia aquí, por lo que agrupamos todo en este Router
+const authRouter = express.Router();
+app.use('/api/auth', authRouter);
 
 //app.use(passport.initialize());
 
@@ -48,39 +52,55 @@ redisClient.connect().catch(err => {
     console.error('[Redis] No se pudo conectar a Redis. Las funciones de logout no estarán disponibles.', err);
 });
 
-passport.use(new GoogleStrategy({
-    clientID: process.env.GOOGLE_CLIENT_ID,
-    clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-    callbackURL: "/auth/google/callback" // El Gateway redirigirá a esta ruta interna
-  },
-  async (accessToken, refreshToken, profile, done) => {
-    try {
-        const [user, created] = await User.findOrCreate({
-            where: { email: profile.emails[0].value },
-            defaults: {
-                name: profile.displayName,
-                isEmailVerified: true // El email de Google ya está verificado
-            }
-        });
-        return done(null, user);
-    } catch (error) {
-        return done(error, null);
-    }
-  }
-));
+if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
+    passport.use(new GoogleStrategy({
+        clientID: process.env.GOOGLE_CLIENT_ID,
+        clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+        callbackURL: "/auth/google/callback" // El Gateway redirigirá a esta ruta interna
+      },
+      async (accessToken, refreshToken, profile, done) => {
+        try {
+            const [user, created] = await User.findOrCreate({
+                where: { email: profile.emails[0].value },
+                defaults: {
+                    name: profile.displayName,
+                    isEmailVerified: true // El email de Google ya está verificado
+                }
+            });
+            return done(null, user);
+        } catch (error) {
+            return done(error, null);
+        }
+      }
+    ));
+} else {
+    console.warn('[Auth-Service] ⚠️ Autenticación con Google deshabilitada: Faltan credenciales en el .env');
+}
 
 // --- Conexión a Base de Datos ---
+const useSSL = process.env.NODE_ENV === 'production' || process.env.DB_SSL === 'true';
+
 const sequelize = new Sequelize(process.env.DATABASE_URL, {
     dialect: 'postgres',
     logging: false, // Desactivar logs de SQL en producción
     dialectOptions: {
-      ssl: { 
-          require: false, 
-          rejectUnauthorized: false // Requerido para Render
-        }
+        ...(useSSL && {
+            ssl: { 
+                require: true, 
+                rejectUnauthorized: false // Requerido para Render / Producción
+            }
+        })
     }
 });
 
+// Preferencias por defecto orientadas a SoftRestaurant
+const DEFAULT_NOTIFICATION_PREFERENCES = {
+    cancelaciones: true,
+    aperturaCajon: true,
+    cierreTurno: true,
+    descuentosAltos: true,
+    metaVenta: false
+};
 
 // --- Modelo de Datos: User (Expandido para características profesionales) ---
 const User = sequelize.define('User', {
@@ -88,6 +108,7 @@ const User = sequelize.define('User', {
     name: { type: DataTypes.STRING, allowNull: true },
     email: { type: DataTypes.STRING, allowNull: false, unique: true, validate: { isEmail: true } },
     password: { type: DataTypes.STRING, allowNull: false },
+    pushToken: { type: DataTypes.STRING, allowNull: true },
     restaurantName: { type: DataTypes.STRING, allowNull: true },
     phoneNumber: { type: DataTypes.STRING, allowNull: true },
     role: { type: DataTypes.STRING, defaultValue: 'RestaurantOwners' },
@@ -104,7 +125,7 @@ const User = sequelize.define('User', {
     },
     emailVerificationToken: {
         type: DataTypes.STRING,
-        allowNull: true
+        allowType: true
     },
 
     // Para Magic Links
@@ -363,9 +384,9 @@ const auditTrail = (action) => async (req, res, next) => {
     next();
 };
 
-// --- Rutas del Servicio de Autenticación ---
+// --- Rutas del Servicio de Autenticación (Asignadas al authRouter) ---
 
-app.post('/test-crash', (req, res) => {
+authRouter.post('/test-crash', (req, res) => {
     console.log('[SMOKE TEST] >>> Petición recibida en /test-crash');
     console.log('[SMOKE TEST] >>> Cuerpo de la petición:', req.body);
     res.status(200).json({
@@ -376,31 +397,35 @@ app.post('/test-crash', (req, res) => {
 });
 
 // POST /register
-// En services/auth-service/server.js
-
-app.post('/register', async (req, res) => {
+authRouter.post('/register', async (req, res) => {
     const { name, email, password, restaurantName } = req.body;
 
     if (!email || !password || !name || !restaurantName) {
         return res.status(400).json({ success: false, message: 'Todos los campos son requeridos.' });
     }
     
-    // Iniciamos una transacción para asegurar la integridad de los datos
+    // Transacción atómica para garantizar la creación del usuario y su restaurante
     const transaction = await sequelize.transaction();
 
     try {
-        // 1. Crear el usuario
+        // 1. Crear el Usuario
         const hashedPassword = await bcrypt.hash(password, 10);
         const user = await User.create({
             name,
-            email: email.toLowerCase(),
+            email: email.toLowerCase().trim(),
             password: hashedPassword,
             restaurantName
         }, { transaction });
-        
-        // --- INICIO DE LA LÓGICA DE AUTO-LOGIN ---
 
-        // 2. Generar Tokens (igual que en /login)
+        // 2. Crear la Sucursal/Restaurante vinculado al usuario en la tabla 'restaurants'
+        await Restaurant.create({
+            userId: user.id,
+            name: restaurantName,
+            status: 'Activo',
+            connectionMethod: 'direct'
+        }, { transaction });
+
+        // 3. Generar Tokens (JWT)
         const accessToken = jwt.sign(
             { id: user.id, role: user.role },
             process.env.JWT_SECRET,
@@ -412,62 +437,51 @@ app.post('/register', async (req, res) => {
             { expiresIn: '7d' }
         );
 
-        // 3. Hashear y Guardar el Refresh Token en la Base de Datos
+        // 4. Hashear y Guardar Refresh Token
         const hashedRefreshToken = await bcrypt.hash(refreshToken, 10);
         await RefreshToken.create({
             userId: user.id,
             token: hashedRefreshToken,
-            expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000) // 7 días
+            expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
         }, { transaction });
-        
-        // --- CONFIGURACIÓN DE COOKIES CORREGIDA ---
-        // Esto define si estamos en producción para asignar el dominio principal
+
+        // 5. Configurar Cookies
         const isProduction = process.env.NODE_ENV === 'production';
         const domain = isProduction ? '.nextmanager.com.mx' : undefined;
 
-        // 4. Establecer las Cookies Seguras para la Web
         res.cookie('accessToken', `Bearer ${accessToken}`, {
             httpOnly: true,
-            secure: isProduction, // true en producción (HTTPS)
-            sameSite: 'lax',      // Necesario para volver de Mercado Pago
-            domain: domain,       // <--- CLAVE PARA COMPARTIR ENTRE SUBDOMINIOS
+            secure: isProduction,
+            sameSite: 'lax',
+            domain: domain,
             path: '/',
-            maxAge: 15 * 60 * 1000 // 15 minutos
+            maxAge: 15 * 60 * 1000
         });
 
         res.cookie('refreshToken', refreshToken, {
             httpOnly: true,
             secure: isProduction,
             sameSite: 'lax',
-            domain: domain,       // <--- CLAVE PARA COMPARTIR ENTRE SUBDOMINIOS
-            path: '/',            // Unificamos el path para evitar errores de lectura
-            maxAge: 7 * 24 * 60 * 60 * 1000 // 7 días
+            domain: domain,
+            path: '/',
+            maxAge: 7 * 24 * 60 * 60 * 1000
         });
 
-        // --- FIN DE LA LÓGICA DE AUTO-LOGIN ---
-
-        // Si todo sale bien, confirmamos la transacción en la base de datos
+        // 6. Confirmar Transacción
         await transaction.commit();
-
-        // 5. Enviar correo de bienvenida (de forma asíncrona)
-        const welcomeHtml = `<h1>¡Bienvenido a NextManager, ${name}!</h1><p>Tu cuenta ha sido creada exitosamente. Ya puedes continuar con la configuración de tu plan.</p>`;
-        // Asegúrate de que sendEmail esté importado
-        // sendEmail(user.email, '¡Bienvenido a NextManager!', welcomeHtml).catch(console.error);
 
         const userResponse = user.toJSON();
         delete userResponse.password;
 
-        // 6. Devolver respuesta exitosa (código 201: Creado)
         res.status(201).json({ 
             success: true, 
             message: 'Usuario registrado y sesión iniciada.',
-            accessToken: `Bearer ${accessToken}`, // Para la app mobile
+            accessToken: `Bearer ${accessToken}`,
             refreshToken: refreshToken,
             user: userResponse 
         });
 
     } catch (error) {
-        // Si algo falla, revertimos todos los cambios en la base de datos
         await transaction.rollback();
         
         if (error.name === 'SequelizeUniqueConstraintError') {
@@ -478,13 +492,13 @@ app.post('/register', async (req, res) => {
     }
 });
 
-app.get('/health', (req, res) => {
+authRouter.get('/health', (req, res) => {
   res.status(200).json({ status: 'ok' });
 });
 
 
 // GET /me
-app.get('/me', authenticateToken, async (req, res) => {
+authRouter.get('/me', authenticateToken, async (req, res) => {
     try {
         const user = await User.findByPk(req.user.id, {
             attributes: { exclude: ['password', 'passwordResetToken', 'passwordResetExpires', 'twoFactorSecret'] }
@@ -499,8 +513,8 @@ app.get('/me', authenticateToken, async (req, res) => {
 
 // --- Rutas de Gestión de Contraseña ---
 
-// POST /password/change - Para usuarios logueados que quieren cambiar su contraseña
-app.post('/password/change', authenticateToken, async (req, res) => {
+// POST /password/change
+authRouter.post('/password/change', authenticateToken, async (req, res) => {
     const { currentPassword, newPassword } = req.body;
     if (!currentPassword || !newPassword) return res.status(400).json({ success: false, message: 'La contraseña actual y la nueva son requeridas.' });
     
@@ -520,7 +534,7 @@ app.post('/password/change', authenticateToken, async (req, res) => {
 
 
 // POST /password/forgot
-app.post('/password/forgot', async (req, res) => {
+authRouter.post('/password/forgot', async (req, res) => {
     const { email } = req.body;
     try {
         const user = await User.findOne({ where: { email: email.toLowerCase() } });
@@ -535,7 +549,6 @@ app.post('/password/forgot', async (req, res) => {
             const emailHtml = `<h1>Restablecimiento de Contraseña</h1><p>Recibiste este correo porque solicitaste restablecer tu contraseña. Haz clic en el siguiente enlace para continuar:</p><a href="${resetUrl}" style="color: blue;">${resetUrl}</a><p>Si no solicitaste esto, ignora este correo. El enlace expira en 10 minutos.</p>`;
             sendEmail(user.email, 'Restablecimiento de Contraseña para NextManager', emailHtml).catch(console.error);
         }
-        // Siempre devolvemos el mismo mensaje para no revelar si un email existe o no
         res.status(200).json({ success: true, message: 'Si tu correo está registrado, recibirás un enlace para restablecer tu contraseña.' });
     } catch (error) {
         console.error('[Auth-Service /password/forgot] Error:', error);
@@ -544,7 +557,7 @@ app.post('/password/forgot', async (req, res) => {
 });
 
 // POST /password/reset
-app.post('/password/reset', async (req, res) => {
+authRouter.post('/password/reset', async (req, res) => {
     const { token, password } = req.body;
     if (!token || !password) return res.status(400).json({ success: false, message: 'El token y la nueva contraseña son requeridos.' });
     
@@ -569,58 +582,87 @@ app.post('/password/reset', async (req, res) => {
     }
 });
 
-// En services/auth-service/server.js
-
-app.post('/refresh-token', async (req, res) => {
-    // El refreshToken puede venir del body (mobile) o de la cookie (web)
-    const incomingRefreshToken = req.body.refreshToken || req.cookies.refreshToken;
+// ============================================================================
+// POST /refresh-token
+// ============================================================================
+authRouter.post('/refresh-token', async (req, res) => {
+    const incomingRefreshToken = req.body?.refreshToken || req.cookies?.refreshToken;
 
     if (!incomingRefreshToken) {
         return res.status(401).json({ success: false, message: 'No se proporcionó token de refresco.' });
     }
 
     try {
-        // 1. Verificamos la firma y la caducidad del refresh token
-        const decoded = jwt.verify(incomingRefreshToken, process.env.JWT_REFRESH_SECRET);
+        const cleanRefreshToken = incomingRefreshToken.startsWith('Bearer ')
+            ? incomingRefreshToken.slice(7).trim()
+            : incomingRefreshToken.trim();
+
+        const decoded = jwt.verify(cleanRefreshToken, process.env.JWT_REFRESH_SECRET);
         const userId = decoded.id;
 
-        // 2. Buscamos TODOS los refresh tokens de ese usuario en la BD
         const userTokens = await RefreshToken.findAll({ where: { userId } });
         if (!userTokens.length) {
-            return res.status(403).json({ success: false, message: 'Token de refresco no encontrado.' });
+            return res.status(401).json({ success: false, message: 'Token de refresco no encontrado.' });
         }
-        
-        // 3. Comparamos el token recibido con los que están guardados (hasheados)
+
         let validTokenFound = false;
         for (const tokenRecord of userTokens) {
-            const isMatch = await bcrypt.compare(incomingRefreshToken, tokenRecord.token);
-            if (isMatch && tokenRecord.expiresAt > new Date()) {
+            const isMatch = await bcrypt.compare(cleanRefreshToken, tokenRecord.token);
+            if (isMatch && new Date(tokenRecord.expiresAt) > new Date()) {
                 validTokenFound = true;
                 break;
             }
         }
 
         if (!validTokenFound) {
-            return res.status(403).json({ success: false, message: 'Token de refresco inválido o expirado.' });
+            return res.status(401).json({ success: false, message: 'Token de refresco inválido o expirado.' });
         }
 
-        // 4. Si es válido, generamos un nuevo Access Token
-        const accessTokenPayload = { id: decoded.id, email: decoded.email, role: decoded.role };
+        // Asegurar que email y role existan aunque el refreshToken solo guardara el id
+        let userEmail = decoded.email;
+        let userRole = decoded.role;
+        if (!userEmail || !userRole) {
+            const user = await User.findByPk(userId, { attributes: ['id', 'email', 'role'] });
+            if (user) {
+                userEmail = user.email;
+                userRole = user.role;
+            }
+        }
+
+        const accessTokenPayload = { id: userId, email: userEmail, role: userRole };
         const newAccessToken = jwt.sign(accessTokenPayload, process.env.JWT_SECRET, { expiresIn: '15m' });
 
-        res.json({
+        const isProduction = process.env.NODE_ENV === 'production';
+        const domain = isProduction ? '.nextmanager.com.mx' : undefined;
+
+        // Actualizar también la cookie accessToken por si la app usa cookies
+        res.cookie('accessToken', `Bearer ${newAccessToken}`, {
+            httpOnly: true,
+            secure: true,
+            sameSite: 'lax',
+            domain,
+            path: '/',
+            maxAge: 15 * 60 * 1000
+        });
+
+        return res.status(200).json({
             success: true,
             accessToken: `Bearer ${newAccessToken}`
         });
 
     } catch (error) {
-        console.error("[Auth-Service /refresh-token] ERROR:", error);
-        return res.status(403).json({ success: false, message: 'Token de refresco inválido o expirado.' });
+        console.warn('[Auth-Service /refresh-token] Token expirado o inválido:', error.message);
+        // Limpiar cookies expiradas para que el cliente no las siga reenviando
+        res.clearCookie('accessToken', { path: '/' });
+        res.clearCookie('refreshToken', { path: '/' });
+        res.clearCookie('refreshToken', { path: '/api/auth/refresh-token' });
+
+        return res.status(401).json({ success: false, message: 'Token de refresco inválido o expirado.' });
     }
 });
 
-// GET /notifications/settings - Obtener las preferencias del usuario logueado
-app.get('/notifications/settings', authenticateToken, async (req, res) => {
+// GET /notifications/settings
+authRouter.get('/notifications/settings', authenticateToken, async (req, res) => {
     try {
         const user = await User.findByPk(req.user.id, {
             attributes: ['notificationPreferences']
@@ -628,14 +670,19 @@ app.get('/notifications/settings', authenticateToken, async (req, res) => {
         if (!user) {
             return res.status(404).json({ success: false, message: 'Usuario no encontrado.' });
         }
-        res.status(200).json({ success: true, settings: user.notificationPreferences });
+        
+        // Si el usuario nunca ha guardado preferencias, devolver las por defecto
+        const settings = user.notificationPreferences || DEFAULT_NOTIFICATION_PREFERENCES;
+        
+        res.status(200).json({ success: true, settings });
     } catch (error) {
+        console.error('[Auth] Error al obtener preferencias:', error);
         res.status(500).json({ success: false, message: 'Error al obtener las preferencias.' });
     }
 });
 
-// PUT /notifications/settings - Actualizar las preferencias del usuario logueado
-app.put('/notifications/settings', authenticateToken, async (req, res) => {
+// PUT /notifications/settings
+authRouter.put('/notifications/settings', authenticateToken, async (req, res) => {
     const newSettings = req.body;
     try {
         const [updatedCount] = await User.update(
@@ -647,28 +694,69 @@ app.put('/notifications/settings', authenticateToken, async (req, res) => {
         }
         res.status(200).json({ success: true, message: 'Preferencias actualizadas.' });
     } catch (error) {
+        console.error('[Auth] Error al actualizar preferencias:', error);
         res.status(500).json({ success: false, message: 'Error al actualizar las preferencias.' });
     }
 });
 
-// --- Rutas para Social Login ---
-// GET /auth/google - Redirige al usuario a Google para autenticarse
-app.get('/auth/google', passport.authenticate('google', { scope: ['profile', 'email'] }));
+// POST /notifications/test-push (ENDPOINT DE PRUEBA)
+authRouter.post('/notifications/test-push', authenticateToken, async (req, res) => {
+    try {
+        const user = await User.findByPk(req.user.id);
+        if (!user || !user.pushToken) {
+            return res.status(400).json({ 
+                success: false, 
+                message: 'El usuario no tiene un pushToken registrado en el sistema.' 
+            });
+        }
 
-// GET /auth/google/callback - Google redirige aquí después de la autenticación
-app.get('/auth/google/callback', passport.authenticate('google', { session: false, failureRedirect: '/login/failed' }),
+        const result = await sendPushNotification(
+            user.pushToken,
+            '🔔 Prueba de Notificación',
+            '¡Tu sistema NextFactura está conectado y listo para recibir alertas!',
+            { tipo: 'TEST', timestamp: new Date().toISOString() }
+        );
+
+        return res.status(200).json({ success: true, result });
+    } catch (error) {
+        console.error('[Auth] Error en test-push:', error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+});
+
+// POST /notifications/register-token (NUEVO: Guarda el token de Expo del teléfono)
+authRouter.post('/notifications/register-token', authenticateToken, async (req, res) => {
+    const { pushToken } = req.body;
+
+    if (!pushToken) {
+        return res.status(400).json({ success: false, message: 'pushToken es requerido.' });
+    }
+
+    try {
+        await User.update(
+            { pushToken },
+            { where: { id: req.user.id } }
+        );
+        res.status(200).json({ success: true, message: 'Push token registrado correctamente.' });
+    } catch (error) {
+        console.error('[Auth] Error guardando pushToken:', error);
+        res.status(500).json({ success: false, message: 'Error al registrar token de notificación.' });
+    }
+});
+
+// --- Rutas para Social Login ---
+authRouter.get('/auth/google', passport.authenticate('google', { scope: ['profile', 'email'] }));
+
+authRouter.get('/auth/google/callback', passport.authenticate('google', { session: false, failureRedirect: '/login/failed' }),
   (req, res) => {
-    // Si la autenticación es exitosa, req.user contiene el usuario de la base de datos
     const tokenPayload = { id: req.user.id, email: req.user.email, role: req.user.role };
     const token = jwt.sign(tokenPayload, process.env.JWT_SECRET, { expiresIn: '7d' });
-    // Redirige al frontend con el token
     res.redirect(`${process.env.CLIENT_URL_PROD}/auth/success?token=${token}`);
   }
 );
 
-// En services/auth-service/server.js
-
-app.post('/login', async (req, res) => {
+// POST /login
+authRouter.post('/login', async (req, res) => {
     const { email, password } = req.body;
     
     try {
@@ -696,7 +784,7 @@ app.post('/login', async (req, res) => {
         // 2. Hashear y Guardar el Refresh Token en la Base de Datos
         const hashedRefreshToken = await bcrypt.hash(refreshToken, 10);
         const expirationDate = new Date();
-        expirationDate.setDate(expirationDate.getDate() + 7); // 7 días de validez
+        expirationDate.setDate(expirationDate.getDate() + 7);
 
         await RefreshToken.create({
             userId: user.id,
@@ -711,9 +799,9 @@ app.post('/login', async (req, res) => {
         // 3. Establecer las Cookies Seguras para la Web
         res.cookie('accessToken', `Bearer ${accessToken}`, {
             httpOnly: true,
-            secure: isProduction, // true en prod
+            secure: isProduction,
             sameSite: 'lax',
-            domain: domain,       // <--- CLAVE PARA COMPARTIR
+            domain: domain,
             path: '/', 
             maxAge: 15 * 60 * 1000 
         });
@@ -722,12 +810,11 @@ app.post('/login', async (req, res) => {
             httpOnly: true,
             secure: isProduction,
             sameSite: 'lax',
-            domain: domain,       // <--- CLAVE PARA COMPARTIR
-            path:'/',             // Unificamos el path
+            domain: domain,
+            path:'/',
             maxAge: 7 * 24 * 60 * 60 * 1000 
         });
 
-        // 4. Enviar la Respuesta JSON para la App Mobile
         const userResponse = user.toJSON();
         delete userResponse.password;
         
@@ -747,11 +834,11 @@ app.post('/login', async (req, res) => {
 // --- Rutas de Autenticación de Dos Factores (2FA) ---
 
 // POST /2fa/setup
-app.post('/2fa/setup', authenticateToken, async (req, res) => {
+authRouter.post('/2fa/setup', authenticateToken, async (req, res) => {
     try {
         const user = await User.findByPk(req.user.id);
         const secret = authenticator.generateSecret();
-        user.twoFactorSecret = secret; // Guardamos el secreto temporalmente
+        user.twoFactorSecret = secret;
         await user.save();
         const otpAuthUrl = authenticator.keyuri(user.email, 'NextManager', secret);
         const qrCodeDataUrl = await qrcode.toDataURL(otpAuthUrl);
@@ -763,7 +850,7 @@ app.post('/2fa/setup', authenticateToken, async (req, res) => {
 });
 
 // POST /2fa/verify
-app.post('/2fa/verify', authenticateToken, async (req, res) => {
+authRouter.post('/2fa/verify', authenticateToken, async (req, res) => {
     const { token } = req.body;
     try {
         const user = await User.findByPk(req.user.id);
@@ -782,7 +869,7 @@ app.post('/2fa/verify', authenticateToken, async (req, res) => {
 });
 
 // POST /2fa/validate
-app.post('/2fa/validate', async (req, res) => {
+authRouter.post('/2fa/validate', async (req, res) => {
     const { email, token } = req.body;
     try {
         const user = await User.findOne({ where: { email: email.toLowerCase() } });
@@ -800,18 +887,12 @@ app.post('/2fa/validate', async (req, res) => {
     }
 });
 
-// --- ENDPOINT FINAL: OBTENER TODOS LOS DATOS DE LA CUENTA ---
-// En services/auth-service/server.js
-// En services/auth-service/server.js
-
-// En services/auth-service/server.js
-
-app.get('/account-details', authenticateToken, async (req, res) => {
+// GET /account-details
+authRouter.get('/account-details', authenticateToken, async (req, res) => {
     try {
         const userId = req.user.id;
         logger.info(`[Auth-Service /account-details] v2.0 - Buscando datos completos para el usuario: ${userId}`);
 
-        // 1. Buscamos los datos principales en paralelo
         const [user, activeSubscription, restaurants] = await Promise.all([
             User.findByPk(userId, {
                 attributes: { exclude: ['password', 'passwordResetToken', 'passwordResetExpires', 'twoFactorSecret', 'emailVerificationToken', 'magicLinkToken', 'magicLinkExpires'] }
@@ -819,7 +900,7 @@ app.get('/account-details', authenticateToken, async (req, res) => {
             PlanPurchase.findOne({ where: { userId: userId, status: 'active' } }),
             Restaurant.findAll({ 
                 where: { userId: userId },
-                attributes: ['id', 'name', 'status', 'agentKey'] 
+                attributes: ['id', 'name', 'agentKey'] 
             })
         ]);
 
@@ -828,14 +909,12 @@ app.get('/account-details', authenticateToken, async (req, res) => {
             return res.status(404).json({ success: false, message: 'Usuario no encontrado.' });
         }
 
-        // 2. Buscamos los datos fiscales
         let fiscalData = null;
         if (restaurants && restaurants.length > 0) {
             const primaryRestaurantId = restaurants[0].id;
             fiscalData = await FiscalData.findOne({ where: { restaurantId: primaryRestaurantId } });
         }
 
-        // 3. Construimos el objeto de respuesta final y completo
         const accountData = {
             profile: {
                 id: user.id,
@@ -861,10 +940,7 @@ app.get('/account-details', authenticateToken, async (req, res) => {
             restaurants: restaurants || []
         };
 
-        // --- ¡LOG DE VERIFICACIÓN AÑADIDO! ---
-        // Si ves este log, significa que el nuevo código se está ejecutando.
         logger.info(`[Auth-Service /account-details] v2.0 - DATOS CONSTRUIDOS. Nombre del plan: ${accountData.plan.name}`);
-        // --- FIN DEL LOG DE VERIFICACIÓN ---
 
         res.json({ success: true, data: accountData });
 
@@ -874,56 +950,80 @@ app.get('/account-details', authenticateToken, async (req, res) => {
     }
 });
 
-// --- Endpoint de Logout ---
-// En services/auth-service/server.js
-
-app.post('/logout', authenticateToken, async (req, res) => {
+// ============================================================================
+// POST /logout (SIN authenticateToken obligatorio para evitar bucles con tokens expirados)
+// ============================================================================
+authRouter.post('/logout', async (req, res) => {
     try {
-        // --- 1. Lógica de Lista Negra de Redis (Tu código actual) ---
-        // Esto es bueno para invalidar el accessToken actual de inmediato.
-        const jti = req.user.jti; 
-        const exp = req.user.exp;
-        const remainingTime = exp - Math.floor(Date.now() / 1000);
+        // 1. Intentar extraer el token de cabeceras o cookies (si aún existe)
+        const authHeader = req.headers['authorization'];
+        const rawCookieToken = req.cookies?.accessToken;
+        const tokenSource = authHeader || rawCookieToken;
 
-        if (redisClient.isOpen && jti && remainingTime > 0) {
-            await redisClient.set(`blacklist:${jti}`, 'revoked', { 'EX': remainingTime });
-            logger.info(`[Auth-Logout] Token ${jti} añadido a la lista negra.`);
+        if (tokenSource) {
+            const token = tokenSource.startsWith('Bearer ') 
+                ? tokenSource.slice(7).trim() 
+                : tokenSource.trim();
+
+            try {
+                // Verificar ignorando expiración por si acaso, o solo revocar si aún tiene vida útil
+                const decoded = jwt.verify(token, process.env.JWT_SECRET, { ignoreExpiration: true });
+                const jti = decoded?.jti;
+                const exp = decoded?.exp;
+                const remainingTime = exp ? exp - Math.floor(Date.now() / 1000) : 0;
+
+                if (redisClient?.isOpen && jti && remainingTime > 0) {
+                    await redisClient.set(`blacklist:${jti}`, 'revoked', { EX: remainingTime });
+                    logger.info(`[Auth-Logout] Token ${jti} añadido a la lista negra.`);
+                }
+            } catch (tokenErr) {
+                // Si el token es inválido o malformado, lo ignoramos y permitimos el logout
+                logger.info('[Auth-Logout] Logout solicitado con token expirado o sin token válido.');
+            }
         }
-        
-        // Opcional: Invalidar el Refresh Token en la BD (como lo vimos para eliminar cuenta)
-        // await RefreshToken.destroy({ where: { token: hashedToken }});
 
-        // --- 2. Lógica de Borrado de Cookies (La parte que faltaba) ---
-        // Le decimos al navegador que borre las cookies estableciendo su edad máxima en 0.
+        const isProduction = process.env.NODE_ENV === 'production';
+        const domain = isProduction ? '.nextmanager.com.mx' : undefined;
 
+        // 2. Limpiar cookies tanto en raíz como en subrutas
         res.cookie('accessToken', '', {
             httpOnly: true,
             secure: true,
             sameSite: 'lax',
+            domain,
             path: '/',
-            maxAge: 0 // Expira inmediatamente
+            maxAge: 0
         });
 
         res.cookie('refreshToken', '', {
             httpOnly: true,
             secure: true,
             sameSite: 'lax',
-            path: '/api/auth/refresh-token',
-            maxAge: 0 // Expira inmediatamente
+            domain,
+            path: '/',
+            maxAge: 0
         });
-        
-        // --- 3. Respuesta Final ---
-        res.status(200).json({ success: true, message: 'Sesión cerrada exitosamente.' });
+
+        res.cookie('refreshToken', '', {
+            httpOnly: true,
+            secure: true,
+            sameSite: 'lax',
+            domain,
+            path: '/api/auth/refresh-token',
+            maxAge: 0
+        });
+
+        return res.status(200).json({ success: true, message: 'Sesión cerrada exitosamente.' });
 
     } catch (error) {
         logger.error('[Auth-Service /logout] Error:', error);
-        res.status(500).json({ success: false, message: 'Error al cerrar la sesión.' });
+        // Incluso ante un fallo inesperado, respondemos 200 para que la app móvil no se bloquee
+        return res.status(200).json({ success: true, message: 'Sesión finalizada.' });
     }
 });
 
 // --- ARRANQUE DEL SERVIDOR (VERSIÓN ROBUSTA) ---
 const PORT = process.env.AUTH_SERVICE_PORT || 3001;
-// Reemplaza la función startServer en cada servicio con esta versión
 
 const startServer = async () => {
     try {
@@ -931,20 +1031,16 @@ const startServer = async () => {
         await sequelize.authenticate();
         console.log(`[Service] Conexión con la base de datos establecida exitosamente.`);
 
-        // 2. La sincronización de modelos se ha eliminado.
-        // El servicio ahora asume que las tablas ya existen y están correctas.
-        
-        // 3. Inicia el servidor Express para escuchar peticiones.
+        // 2. Inicia el servidor Express para escuchar peticiones inmediatamente
         app.listen(PORT, () => {
             logger.info(`🚀 Service escuchando en el puerto ${PORT}`);
-
         });
     } catch (error) {
-       logger.error('Error catastrófico al iniciar', { 
-    service: 'auth-service', // Identifica el servicio
-    error: error.message, 
-    stack: error.stack 
-});
+        logger.error('Error catastrófico al iniciar', { 
+            service: 'auth-service', 
+            error: error.message, 
+            stack: error.stack 
+        });
     }
 };
 

@@ -40,8 +40,6 @@ services:
     build: ./api-gateway
     restart: on-failure
     env_file: [".env"]
-    ports:
-      - "4000:8080"
     depends_on:
       auth-service:
         condition: service_started
@@ -61,6 +59,26 @@ services:
         condition: service_started
     networks:
       - app-net
+
+  # --- Frontend (Nginx y React) ---
+  # Los puertos están cerrados al exterior: solo cloudflared puede acceder
+  frontend:
+    build: ../nextfactura
+    restart: always
+    networks:
+      - app-net
+    depends_on:
+      - api-gateway
+
+  # --- Cloudflare Tunnel (Exposición Segura) ---
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: always
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    networks:
+      - app-net
+    depends_on:
+      - frontend
   
   # --- Microservicios de la Aplicación ---
   auth-service:

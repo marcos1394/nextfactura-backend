@@ -10,7 +10,7 @@ app.use(express.json({ limit: '5mb' })); // Límite generoso para los adjuntos e
 
 // --- INICIALIZACIÓN DEL CLIENTE DE RESEND ---
 // El constructor de Resend buscará automáticamente la variable de entorno RESEND_API_KEY
-const resend = new Resend();
+const resend = process.env.RESEND_API_KEY ? new Resend(process.env.RESEND_API_KEY) : null;
 
 // --- MIDDLEWARE DE SEGURIDAD INTERNA ---
 // Asegura que solo otros de tus microservicios puedan llamar a estos endpoints

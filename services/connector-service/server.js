@@ -1,4 +1,4 @@
-// services/connector-service/server.js (Versión Final y Completa)
+// services/connector-service/server.js (Versión con Streaming y Eventos)
 
 require('dotenv').config();
 const http = require('http');
@@ -22,7 +22,7 @@ const clients = new Map();
 console.log('[Connector-Service] Servicio iniciando...');
 
 // --- 2. LÓGICA DE MANEJO DE CONEXIONES WEBSOCKET ---
-wss.on('connection', async (ws, req) => { // La función ahora es 'async'
+wss.on('connection', async (ws, req) => {
     const agentKey = req.headers['x-agent-key'];
 
     if (!agentKey) {
@@ -31,7 +31,7 @@ wss.on('connection', async (ws, req) => { // La función ahora es 'async'
         return;
     }
 
-    // --- VALIDACIÓN DE LA CLAVE DE AGENTE (Lógica implementada) ---
+    // --- VALIDACIÓN DE LA CLAVE DE AGENTE ---
     try {
         const validationUrl = `${process.env.RESTAURANT_SERVICE_URL}/internal/validate-agent-key`;
         const response = await fetch(validationUrl, {
@@ -48,7 +48,7 @@ wss.on('connection', async (ws, req) => { // La función ahora es 'async'
             return;
         }
         
-        // Usamos el restaurantId como nuestro identificador único y seguro
+        // El restaurantId es el identificador único
         const clientId = validationResult.restaurantId;
 
         ws.id = uuidv4();
@@ -61,8 +61,25 @@ wss.on('connection', async (ws, req) => { // La función ahora es 'async'
         ws.on('message', (message) => {
             try {
                 const parsedMessage = JSON.parse(message);
-                console.log(`[Connector-Service] Mensaje recibido del Cliente ID ${clientId}.`);
 
+                // CASO A: EVENTO EMITIDO POR EL WATCHER (STREAMING EN TIEMPO REAL)
+                if (parsedMessage.type === 'event') {
+                    const eventPayload = JSON.stringify({
+                        restaurantId: clientId,
+                        event: parsedMessage.event || 'pos:change',
+                        timestamp: parsedMessage.timestamp || Date.now(),
+                        data: parsedMessage.data || {}
+                    });
+
+                    // Publicar en canal general y específico por restaurante
+                    publisher.publish('pos-events', eventPayload);
+                    publisher.publish(`pos:events:${clientId}`, eventPayload);
+                    
+                    console.log(`[Connector-Service] ⚡ Evento '${parsedMessage.event}' emitido por Restaurante ${clientId} publicado en Redis.`);
+                    return;
+                }
+
+                // CASO B: RESPUESTA A UNA CONSULTA SQL (CORRELATION ID)
                 if (parsedMessage.correlationId) {
                     const responsePayload = JSON.stringify({
                         correlationId: parsedMessage.correlationId,
@@ -105,7 +122,6 @@ app.post('/internal/send-command', (req, res) => {
     const targetClient = clients.get(clientId);
 
     if (targetClient && targetClient.readyState === 1) { // 1 === WebSocket.OPEN
-        // Guardamos el correlationId en la conexión para saber a quién responder después.
         targetClient.correlationId = correlationId;
         const message = JSON.stringify({ command, correlationId, data });
         targetClient.send(message);

@@ -159,6 +159,9 @@ const startServer = async () => {
         await sequelize.authenticate();
         console.log(`[Content-Service] Conexión con la base de datos establecida exitosamente.`);
         
+        await sequelize.sync({ alter: true });
+        console.log(`[Content-Service] Tablas sincronizadas con la base de datos.`);
+        
         app.listen(PORT, () => {
             console.log(`🚀 Content-Service escuchando en el puerto ${PORT}`);
         });

@@ -3,6 +3,13 @@ node_modules/
 
 # Archivos de entorno - ¡NUNCA SUBIR A GITHUB!
 .env
+.env.*
+!.env.example
+
+# Certificados SSL / Certbot
+certbot/
+*.pem
+*.key
 
 # Logs
 npm-debug.log*
