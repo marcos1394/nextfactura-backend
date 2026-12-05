@@ -297,15 +297,26 @@ class ProdigiaClient {
     }
 }
 
-// --- Middleware de Autenticación ---
+// --- Middleware de Autenticación (soporta Bearer header y cookie accessToken) ---
+const extractCookieToken = (cookieHeader = '') => {
+    const match = cookieHeader.match(/(?:^|;\s*)accessToken=([^;]+)/);
+    if (!match) return null;
+    const raw = decodeURIComponent(match[1]);
+    return raw.startsWith('Bearer ') ? raw.slice(7).trim() : raw.trim();
+};
+
 const authenticateToken = (req, res, next) => {
     const authHeader = req.headers['authorization'];
-    const token = authHeader && authHeader.split(' ')[1];
+    const headerToken = authHeader && authHeader.split(' ')[1];
+    const token = headerToken || extractCookieToken(req.headers.cookie);
     if (!token) return res.status(401).json({ success: false, message: 'Token no proporcionado.' });
     try {
         req.user = jwt.verify(token, process.env.JWT_SECRET);
         next();
     } catch (err) {
+        if (err.name === 'TokenExpiredError') {
+            return res.status(401).json({ success: false, message: 'Token expirado.' });
+        }
         return res.status(403).json({ success: false, message: 'Token inválido.' });
     }
 };
@@ -321,9 +332,12 @@ const authenticateService = (req, res, next) => {
 
 // --- Función auxiliar para obtener datos del restaurante ---
 async function getRestaurantData(restaurantId, authHeader) {
-    const restaurantServiceUrl = process.env.RESTAURANT_SERVICE_URL;
-    const respRestaurant = await fetch(`${restaurantServiceUrl}/restaurants/${restaurantId}`, {
-        headers: { 'Authorization': authHeader }
+    const restaurantServiceUrl = process.env.RESTAURANT_SERVICE_URL || 'http://restaurant-service:4002';
+    const respRestaurant = await fetch(`${restaurantServiceUrl}/internal/data/${restaurantId}`, {
+        headers: {
+            'X-Internal-Secret': process.env.INTERNAL_SECRET_KEY,
+            ...(authHeader ? { 'Authorization': authHeader } : {})
+        }
     });
     const restaurantData = await respRestaurant.json();
     if (!respRestaurant.ok || !restaurantData.success) {
@@ -369,7 +383,7 @@ app.post('/stamp', authenticateService, async (req, res) => {
         // --- PASO 1: VERIFICAR Y USAR UN TIMBRE ---
         logger.info(`[PAC-Service] Verificando timbres para el usuario ${userId}`);
         const paymentServiceUrl = process.env.PAYMENT_SERVICE_URL || 'http://payment-service:4003';
-        const stampResponse = await fetch(`${paymentServiceUrl}/internal/use-stamp`, {
+        const stampResponse = await fetch(`${paymentServiceUrl}/api/payments/internal/use-stamp`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-Internal-Secret': process.env.INTERNAL_SECRET_KEY },
             body: JSON.stringify({ userId })
@@ -438,11 +452,12 @@ app.post('/stamp', authenticateService, async (req, res) => {
         );
         
         logger.info(`[PAC-Service] Enviando petición de timbrado a Prodigia.`);
-        const timbradoResponse = await client.timbrarDesdeJson(cfdiJson, certBase64, keyBase64, csdPassword, true);
+        const isProdigiaTestMode = process.env.PRODIGIA_TEST_MODE !== 'false';
+        const timbradoResponse = await client.timbrarDesdeJson(cfdiJson, certBase64, keyBase64, csdPassword, isProdigiaTestMode);
 
         if (timbradoResponse.codigo !== 0) {
             logger.warn(`[PAC-Service] Fallo del PAC (${timbradoResponse.codigo}). Devolviendo timbre al usuario ${userId}.`);
-            await fetch(`${paymentServiceUrl}/internal/refund-stamp`, {
+            await fetch(`${paymentServiceUrl}/api/payments/internal/refund-stamp`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'X-Internal-Secret': process.env.INTERNAL_SECRET_KEY },
                 body: JSON.stringify({ userId })
@@ -811,6 +826,9 @@ app.get('/cfdi/restaurant/:restaurantId', authenticateToken, async (req, res) =>
 
     try {
         const whereClause = { restaurantId };
+        if (req.user?.role !== 'SuperAdmins') {
+            whereClause.userId = req.user.id;
+        }
         if (status) {
             whereClause.status = status;
         }

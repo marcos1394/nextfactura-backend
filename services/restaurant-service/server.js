@@ -4,17 +4,19 @@ const express = require('express');
 const cors = require('cors');
 const bodyParser = require('body-parser');
 const jwt = require('jsonwebtoken'); // ⚠️ FALTABA ESTE IMPORT
-const fs = require('fs'); // <--- CAMBIO CLAVE: Quita el .promises de aquí
-const path = require('path'); // ⚠️ FALTABA ESTE IMPORT
+const fs = require('fs');
+const fsPromises = fs.promises;
+const path = require('path');
 require('dotenv').config();
-const { v4: uuidv4 } = require('uuid'); // <-- AÑADE ESTA LÍNEA
-const pendingRequests = new Map(); // <-- AÑADE ESTA LÍNEA
-const cookieParser = require('cookie-parser'); // <-- AÑADE ESTA IMPORTACIÓN
-const semver = require('semver'); // La librería que acabamos de instalar
-const crypto = require('crypto'); // <-- AÑADE ESTA LÍNEA
+const pendingRequests = new Map();
+const cookieParser = require('cookie-parser');
+const semver = require('semver');
+const crypto = require('crypto');
+const uuidv4 = () => crypto.randomUUID();
 
 // Importar el módulo de archivos seguros
 const { 
+    setModels,
     secureUpload, 
     servePublicFile, 
     servePrivateFile, 
@@ -209,11 +211,71 @@ const PortalConfig = sequelize.define('PortalConfig', {
     },
     secondaryColor: {
         type: DataTypes.STRING
+    },
+    welcomeMessage: {
+        type: DataTypes.TEXT,
+        allowNull: true
+    },
+    showWelcomeMessage: {
+        type: DataTypes.BOOLEAN,
+        defaultValue: true
+    },
+    backgroundImage: {
+        type: DataTypes.STRING,
+        allowNull: true
     }
 }, {
     tableName: 'portal_configs',
     timestamps: true
 });
+
+setModels({ Restaurant, FiscalData });
+
+// Helper para leer archivos CSD/públicos como Base64 de forma segura
+const getFileAsBase64 = async (fileUrl) => {
+    if (!fileUrl) throw new Error('URL de archivo CSD no configurada.');
+    const filename = path.basename(fileUrl);
+    if (!/^[a-zA-Z0-9_\-\.]+$/.test(filename) || filename.includes('..')) {
+        throw new Error('Nombre de archivo CSD inválido.');
+    }
+    const candidates = [
+        path.join(__dirname, 'secure_uploads', 'private', filename),
+        path.join('/app/secure_uploads/private', filename),
+        path.join(__dirname, 'secure_uploads', 'public', filename),
+    ];
+    for (const candidate of candidates) {
+        if (fs.existsSync(candidate)) {
+            const buffer = await fsPromises.readFile(candidate);
+            return buffer.toString('base64');
+        }
+    }
+    throw new Error(`Archivo fiscal no encontrado en disco: ${filename}`);
+};
+
+// Helper para mapear nombres de campos de conexión del frontend (dbHost/dbPort) al modelo
+const normalizeRestaurantInput = (raw = {}) => {
+    const allowed = {};
+    const copyIfDefined = (targetKey, ...sourceKeys) => {
+        for (const k of sourceKeys) {
+            if (raw[k] !== undefined) {
+                allowed[targetKey] = raw[k];
+                return;
+            }
+        }
+    };
+    copyIfDefined('name', 'name');
+    copyIfDefined('address', 'address');
+    copyIfDefined('connectionMethod', 'connectionMethod');
+    copyIfDefined('agentKey', 'agentKey');
+    copyIfDefined('connectionHost', 'connectionHost', 'dbHost');
+    copyIfDefined('connectionPort', 'connectionPort', 'dbPort');
+    copyIfDefined('connectionUser', 'connectionUser', 'dbUser');
+    copyIfDefined('connectionPassword', 'connectionPassword', 'dbPassword');
+    copyIfDefined('connectionDbName', 'connectionDbName', 'dbName');
+    copyIfDefined('vpnUsername', 'vpnUsername');
+    copyIfDefined('vpnPassword', 'vpnPassword');
+    return allowed;
+};
 
 const FiscalRegime = sequelize.define('FiscalRegime', {
     code: { type: DataTypes.STRING, primaryKey: true, allowNull: false },
@@ -407,7 +469,7 @@ restaurantRouter.get('/public/latest-installer', async (req, res) => {
     const fileSuffix = '.msi';
     
     try {
-        const allFiles = await fs.readdir(publicDir);
+        const allFiles = await fsPromises.readdir(publicDir);
         const installerFiles = allFiles
             .filter(file => file.startsWith(filePrefix) && file.endsWith(fileSuffix))
             .map(file => {
@@ -436,41 +498,71 @@ restaurantRouter.get('/full-config', authenticateToken, async (req, res) => {
     try {
         const restaurants = await Restaurant.findAll({
             where: { userId: userId },
-            include: [{
-                model: FiscalData,
-                attributes: { exclude: ['csdPassword'] }
-            }],
+            include: [
+                {
+                    model: FiscalData,
+                    attributes: { exclude: ['csdPassword'] }
+                },
+                {
+                    model: PortalConfig
+                }
+            ],
             order: [['createdAt', 'ASC']]
         });
 
         if (!restaurants || restaurants.length === 0) {
-            return res.json({ success: true, restaurants: [] });
+            return res.json({ success: true, restaurants: [], portalConfig: null });
         }
 
         const formattedData = restaurants.map(r => {
-            const fiscal = r.FiscalData || {};
+            const fiscal = r.FiscalDatum || r.FiscalData || {};
             return {
                 id: r.id,
                 name: r.name,
                 address: r.address,
+                subdomain: r.subdomain,
+                subdomainUrl: r.subdomainUrl,
                 connectionMethod: r.connectionMethod,
                 agentKey: r.agentKey,
-                dbHost: r.dbHost,
-                dbPort: r.dbPort,
-                dbName: r.dbName,
-                dbUser: r.dbUser,
+                dbHost: r.connectionHost || '',
+                dbPort: r.connectionPort || '1433',
+                dbName: r.connectionDbName || '',
+                dbUser: r.connectionUser || '',
                 dbPassword: '',
-                rfc: fiscal.rfc,
-                businessName: fiscal.businessName,
-                fiscalRegime: fiscal.fiscalRegime,
-                fiscalAddress: fiscal.fiscalAddress,
+                rfc: fiscal.rfc || '',
+                businessName: fiscal.businessName || '',
+                fiscalRegime: fiscal.fiscalRegime || '',
+                fiscalAddress: fiscal.fiscalAddress || '',
                 csdPassword: '',
-                csdCertificateUrl: fiscal.csdCertificateUrl,
-                csdKeyUrl: fiscal.csdKeyUrl
+                csdCertificateUrl: fiscal.csdCertificateUrl || null,
+                csdKeyUrl: fiscal.csdKeyUrl || null
             };
         });
-        res.json({ success: true, restaurants: formattedData });
+
+        const primary = restaurants[0];
+        const primaryPortal = primary?.PortalConfig;
+        const portalConfig = primaryPortal ? {
+            portalName: primaryPortal.portalName || '',
+            subdomain: primary.subdomain || '',
+            primaryColor: primaryPortal.primaryColor || '#2563EB',
+            secondaryColor: primaryPortal.secondaryColor || '#1E40AF',
+            logoUrl: primaryPortal.logoUrl || primary.logoUrl || '',
+            welcomeMessage: primaryPortal.welcomeMessage || 'Bienvenido. Ingresa los datos de tu ticket para generar tu factura al instante.',
+            showWelcomeMessage: primaryPortal.showWelcomeMessage !== false,
+            backgroundImage: primaryPortal.backgroundImage || ''
+        } : {
+            portalName: primary?.name || '',
+            subdomain: primary?.subdomain || '',
+            primaryColor: '#2563EB',
+            logoUrl: primary?.logoUrl || '',
+            welcomeMessage: 'Bienvenido. Ingresa los datos de tu ticket para generar tu factura al instante.',
+            showWelcomeMessage: true,
+            backgroundImage: ''
+        };
+
+        res.json({ success: true, restaurants: formattedData, portalConfig });
     } catch (error) {
+        console.error('[Restaurant-Service /full-config] Error:', error);
         res.status(500).json({ success: false, message: 'Error al obtener la configuración del restaurante.' });
     }
 });
@@ -511,7 +603,7 @@ restaurantRouter.post('/',
                 return newObj;
             };
 
-            parsedRestaurantData = cleanData(parsedRestaurantData);
+            parsedRestaurantData = cleanData(normalizeRestaurantInput(parsedRestaurantData));
             parsedFiscalData = cleanData(parsedFiscalData);
 
             if (!parsedRestaurantData.agentKey) {
@@ -584,8 +676,8 @@ restaurantRouter.post('/',
         } catch (error) {
             await transaction.rollback();
             if (req.files) {
-                Object.values(req.files).flat().forEach(async (file) => {
-                    try { await fs.unlink(file.path); } catch (e) {}
+                Object.values(req.files).flat().forEach((file) => {
+                    fsPromises.unlink(file.path).catch(() => {});
                 });
             }
             res.status(500).json({ success: false, message: error.message || 'Error interno al crear el restaurante.' });
@@ -624,6 +716,104 @@ restaurantRouter.get('/internal/data/:restaurantId', authenticateService, async 
     }
 });
 
+// PUT /:restaurantId/portal (Crear o actualizar configuración visual y subdominio del portal)
+restaurantRouter.put('/:restaurantId/portal',
+    authenticateToken,
+    secureUpload.fields([
+        { name: 'logo', maxCount: 1 },
+        { name: 'backgroundImage', maxCount: 1 }
+    ]),
+    async (req, res) => {
+        const { restaurantId } = req.params;
+        const userId = req.user.id;
+        const transaction = await sequelize.transaction();
+
+        try {
+            const restaurant = await Restaurant.findOne({ where: { id: restaurantId, userId }, transaction });
+            if (!restaurant) {
+                await transaction.rollback();
+                return res.status(404).json({ success: false, message: 'Restaurante no encontrado o no autorizado.' });
+            }
+
+            let portalData = req.body.portalData || req.body || {};
+            if (typeof portalData === 'string') {
+                portalData = JSON.parse(portalData);
+            }
+
+            // Actualizar subdominio si cambió y es válido
+            if (portalData.subdomain && typeof portalData.subdomain === 'string') {
+                const cleanSubdomain = portalData.subdomain.trim().toLowerCase();
+                if (cleanSubdomain.length >= 3 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(cleanSubdomain) && cleanSubdomain !== restaurant.subdomain) {
+                    const taken = await Restaurant.findOne({
+                        where: { subdomain: cleanSubdomain, id: { [Op.ne]: restaurant.id } },
+                        transaction
+                    });
+                    if (taken) {
+                        await transaction.rollback();
+                        return res.status(409).json({ success: false, message: 'Ese subdominio ya está en uso.' });
+                    }
+                    const rootDomain = process.env.ROOT_DOMAIN || 'nextmanager.com.mx';
+                    await restaurant.update({
+                        subdomain: cleanSubdomain,
+                        subdomainUrl: `https://${cleanSubdomain}.${rootDomain}`
+                    }, { transaction });
+                }
+            }
+
+            const existingPortal = await PortalConfig.findOne({ where: { restaurantId: restaurant.id }, transaction });
+            const portalUpdates = {
+                portalName: (portalData.portalName && String(portalData.portalName).trim()) || existingPortal?.portalName || restaurant.name,
+                primaryColor: portalData.primaryColor || existingPortal?.primaryColor || '#2563EB',
+                secondaryColor: portalData.secondaryColor || existingPortal?.secondaryColor || '#1E40AF',
+                welcomeMessage: portalData.welcomeMessage !== undefined ? portalData.welcomeMessage : existingPortal?.welcomeMessage,
+                showWelcomeMessage: portalData.showWelcomeMessage !== undefined ? Boolean(portalData.showWelcomeMessage) : (existingPortal?.showWelcomeMessage ?? true),
+            };
+
+            if (req.files?.logo?.[0]) {
+                const newLogoUrl = buildSecureFileUrl(req.files.logo[0].filename, true);
+                portalUpdates.logoUrl = newLogoUrl;
+                await restaurant.update({ logoUrl: newLogoUrl }, { transaction });
+            } else if (portalData.logoUrl && !String(portalData.logoUrl).startsWith('blob:')) {
+                portalUpdates.logoUrl = portalData.logoUrl;
+            }
+
+            if (req.files?.backgroundImage?.[0]) {
+                portalUpdates.backgroundImage = buildSecureFileUrl(req.files.backgroundImage[0].filename, true);
+            } else if (portalData.backgroundImage && !String(portalData.backgroundImage).startsWith('blob:')) {
+                portalUpdates.backgroundImage = portalData.backgroundImage;
+            }
+
+            let savedPortal;
+            if (existingPortal) {
+                savedPortal = await existingPortal.update(portalUpdates, { transaction });
+            } else {
+                savedPortal = await PortalConfig.create({
+                    ...portalUpdates,
+                    restaurantId: restaurant.id
+                }, { transaction });
+            }
+
+            await transaction.commit();
+            res.status(200).json({
+                success: true,
+                message: 'Configuración del portal guardada exitosamente.',
+                portalConfig: savedPortal,
+                subdomain: restaurant.subdomain,
+                subdomainUrl: restaurant.subdomainUrl
+            });
+        } catch (error) {
+            await transaction.rollback();
+            if (req.files) {
+                Object.values(req.files).flat().forEach((file) => {
+                    fsPromises.unlink(file.path).catch(() => {});
+                });
+            }
+            console.error('[Restaurant-Service PUT /:restaurantId/portal] Error:', error);
+            res.status(500).json({ success: false, message: error.message || 'Error al actualizar el portal.' });
+        }
+    }
+);
+
 // PUT /:id (Actualizar Restaurante)
 restaurantRouter.put('/:id', 
     authenticateToken,
@@ -644,18 +834,19 @@ restaurantRouter.put('/:id',
                 return res.status(404).json({ success: false, message: 'Restaurante no encontrado o no autorizado.' });
             }
 
-            let restaurantData = req.body.restaurantData;
+            let restaurantData = req.body.restaurantData || {};
             let fiscalData = req.body.fiscalData;
             
             if (typeof restaurantData === 'string') restaurantData = JSON.parse(restaurantData);
             if (typeof fiscalData === 'string') fiscalData = JSON.parse(fiscalData);
 
-            const updates = { ...restaurantData };
+            const updates = normalizeRestaurantInput(restaurantData);
+            if (updates.connectionPassword === '') delete updates.connectionPassword;
             
             if (req.files?.logo) {
                 if (restaurant.logoUrl) {
                     const oldFilename = path.basename(restaurant.logoUrl);
-                    fs.unlink(path.join(__dirname, 'secure_uploads', 'public', oldFilename)).catch(() => {});
+                    fsPromises.unlink(path.join(__dirname, 'secure_uploads', 'public', oldFilename)).catch(() => {});
                 }
                 updates.logoUrl = buildSecureFileUrl(req.files.logo[0].filename, true);
             }
@@ -665,7 +856,7 @@ restaurantRouter.put('/:id',
                     const newSubdomain = generateSubdomainName(restaurantData.name, id);
                     const subdomainCreated = await createCpanelSubdomain(newSubdomain);
                     if (subdomainCreated) {
-                        const rootDomain = process.env.ROOT_DOMAIN || 'nextfactura.com.mx';
+                        const rootDomain = process.env.ROOT_DOMAIN || 'nextmanager.com.mx';
                         updates.subdomain = newSubdomain;
                         updates.subdomainUrl = `https://${newSubdomain}.${rootDomain}`;
                     }
@@ -677,11 +868,12 @@ restaurantRouter.put('/:id',
             if (fiscalData) {
                 const fiscal = await FiscalData.findOne({ where: { restaurantId: id }, transaction });
                 const fiscalUpdates = { ...fiscalData };
+                if (fiscalUpdates.csdPassword === '') delete fiscalUpdates.csdPassword;
                 
                 if (req.files?.csdCertificate) {
                     if (fiscal?.csdCertificateUrl) {
                         const oldFilename = path.basename(fiscal.csdCertificateUrl);
-                        fs.unlink(path.join(__dirname, 'secure_uploads', 'private', oldFilename)).catch(() => {});
+                        fsPromises.unlink(path.join(__dirname, 'secure_uploads', 'private', oldFilename)).catch(() => {});
                     }
                     fiscalUpdates.csdCertificateUrl = buildSecureFileUrl(req.files.csdCertificate[0].filename, false, id);
                 }
@@ -689,7 +881,7 @@ restaurantRouter.put('/:id',
                 if (req.files?.csdKey) {
                     if (fiscal?.csdKeyUrl) {
                         const oldFilename = path.basename(fiscal.csdKeyUrl);
-                        fs.unlink(path.join(__dirname, 'secure_uploads', 'private', oldFilename)).catch(() => {});
+                        fsPromises.unlink(path.join(__dirname, 'secure_uploads', 'private', oldFilename)).catch(() => {});
                     }
                     fiscalUpdates.csdKeyUrl = buildSecureFileUrl(req.files.csdKey[0].filename, false, id);
                 }
@@ -709,8 +901,8 @@ restaurantRouter.put('/:id',
         } catch (error) {
             await transaction.rollback();
             if (req.files) {
-                Object.values(req.files).flat().forEach(async (file) => {
-                    try { await fs.unlink(file.path); } catch (e) {}
+                Object.values(req.files).flat().forEach((file) => {
+                    fsPromises.unlink(file.path).catch(() => {});
                 });
             }
             res.status(500).json({ success: false, message: error.message || 'Error al actualizar el restaurante.' });
@@ -770,12 +962,16 @@ restaurantRouter.get('/subdomain/check', authenticateToken, async (req, res) => 
     }
 });
 
-// GET /public/data/:restaurantId
+// GET /public/data/:restaurantId (SOLO campos públicos, nunca exponer agentKey ni credenciales DB/VPN)
 restaurantRouter.get('/public/data/:restaurantId', async (req, res) => {
     try {
         const { restaurantId } = req.params;
         const restaurant = await Restaurant.findByPk(restaurantId, {
-            include: [{ model: PortalConfig, attributes: ['portalName', 'logoUrl', 'primaryColor'] }]
+            attributes: ['id', 'name', 'address', 'logoUrl', 'subdomain'],
+            include: [{
+                model: PortalConfig,
+                attributes: ['portalName', 'logoUrl', 'primaryColor', 'secondaryColor', 'welcomeMessage', 'showWelcomeMessage', 'backgroundImage']
+            }]
         });
         if (!restaurant) return res.status(404).json({ success: false, message: 'No encontrado.' });
         res.status(200).json({ success: true, restaurant });
@@ -792,11 +988,13 @@ restaurantRouter.post('/:restaurantId/generate-agent-key', authenticateToken, as
         const restaurant = await Restaurant.findOne({ where: { id: restaurantId, userId } });
         if (!restaurant) return res.status(404).json({ success: false, message: 'No autorizado.' });
 
-        const agentKey = crypto.randomBytes(32).toString('hex');
+        // La columna agentKey en Postgres es DataTypes.UUID
+        const agentKey = uuidv4();
         restaurant.agentKey = agentKey;
         await restaurant.save();
         res.status(200).json({ success: true, agentKey, message: 'Clave generada exitosamente.' });
     } catch (error) {
+        console.error('[Restaurant-Service /generate-agent-key] Error:', error);
         res.status(500).json({ success: false, message: 'Error interno.' });
     }
 });
@@ -822,20 +1020,28 @@ restaurantRouter.get('/portal-branding/:subdomain', async (req, res) => {
     try {
         const { subdomain } = req.params;
         const restaurant = await Restaurant.findOne({
-            where: { subdomain },
-            include: [{ model: PortalConfig, attributes: ['portalName', 'logoUrl', 'primaryColor'] }],
-            attributes: ['id'] 
+            where: { subdomain: subdomain.toLowerCase().trim() },
+            include: [{
+                model: PortalConfig,
+                attributes: ['portalName', 'logoUrl', 'primaryColor', 'secondaryColor', 'welcomeMessage', 'showWelcomeMessage', 'backgroundImage']
+            }],
+            attributes: ['id', 'name', 'logoUrl', 'subdomain']
         });
 
-        if (!restaurant || !restaurant.PortalConfig) {
+        if (!restaurant) {
             return res.status(404).json({ success: false, message: 'No encontrado.' });
         }
 
+        const portal = restaurant.PortalConfig || {};
         const brandingData = {
             restaurantId: restaurant.id,
-            name: restaurant.PortalConfig.portalName, 
-            logoUrl: restaurant.PortalConfig.logoUrl, 
-            primaryColor: restaurant.PortalConfig.primaryColor || '#005DAB'
+            name: portal.portalName || restaurant.name,
+            logoUrl: portal.logoUrl || restaurant.logoUrl || null,
+            primaryColor: portal.primaryColor || '#005DAB',
+            secondaryColor: portal.secondaryColor || '#1E40AF',
+            welcomeMessage: portal.welcomeMessage || null,
+            showWelcomeMessage: portal.showWelcomeMessage !== false,
+            backgroundImage: portal.backgroundImage || null,
         };
         res.status(200).json({ success: true, branding: brandingData });
     } catch (error) {
@@ -846,14 +1052,18 @@ restaurantRouter.get('/portal-branding/:subdomain', async (req, res) => {
 // POST /portal/:restaurantId/search-ticket
 restaurantRouter.post('/portal/:restaurantId/search-ticket', async (req, res) => {
     const { restaurantId } = req.params;
-    const { ticketNumber } = req.body;
-    if (!ticketNumber) return res.status(400).json({ success: false, message: 'Ticket requerido.' });
+    const rawTicket = req.body?.ticketNumber;
+    if (rawTicket === undefined || rawTicket === null || String(rawTicket).trim() === '') {
+        return res.status(400).json({ success: false, message: 'Ticket requerido.' });
+    }
+    const ticketNumber = String(rawTicket).trim();
 
     try {
         const restaurant = await Restaurant.findByPk(restaurantId);
         if (!restaurant) return res.status(404).json({ success: false, message: 'No configurado.' });
         
-        const query = `SELECT TOP 1 total, fecha FROM cheques WHERE numcheque = '${ticketNumber.replace(/'/g, "''")}' AND pagado = 1`;
+        const safeTicket = ticketNumber.replace(/'/g, "''");
+        const query = `SELECT TOP 1 total, fecha FROM cheques WHERE numcheque = '${safeTicket}' AND pagado = 1`;
         let ticketData;
 
         if (restaurant.connectionMethod === 'agent') {
@@ -875,21 +1085,15 @@ restaurantRouter.post('/portal/:restaurantId/search-ticket', async (req, res) =>
             });
 
             const agentResponse = await commandPromise;
-            ticketData = agentResponse[0];
+            ticketData = Array.isArray(agentResponse) ? agentResponse[0] : agentResponse;
         } else {
-            const pool = await getConnectedPool({
-                user: restaurant.connectionUser, 
-                password: restaurant.connectionPassword,
-                server: restaurant.connectionHost, 
-                database: restaurant.connectionDbName,
-                port: restaurant.connectionPort,
+            return res.status(501).json({
+                success: false,
+                message: 'La búsqueda de tickets en el portal requiere el Agente NextFactura conectado en el punto de venta.'
             });
-            const result = await pool.request().query(query);
-            ticketData = result.recordset[0];
-            await pool.close();
         }
 
-        if (!ticketData) return res.status(404).json({ success: false, message: 'Ticket inválido.' });
+        if (!ticketData) return res.status(404).json({ success: false, message: 'Ticket inválido o no pagado.' });
 
         res.status(200).json({
             success: true,
@@ -903,14 +1107,20 @@ restaurantRouter.post('/portal/:restaurantId/search-ticket', async (req, res) =>
 // POST /portal/:restaurantId/generate-invoice
 restaurantRouter.post('/portal/:restaurantId/generate-invoice', async (req, res) => {
     const { restaurantId } = req.params;
-    const { ticket, fiscalData: clientFiscalData } = req.body;
-    if (!ticket || !clientFiscalData) return res.status(400).json({ success: false, message: 'Faltan datos.' });
+    const { ticket, fiscalData: clientFiscalData } = req.body || {};
+    if (!ticket || !ticket.id || !clientFiscalData) {
+        return res.status(400).json({ success: false, message: 'Faltan datos del ticket o del receptor.' });
+    }
 
     try {
         const restaurant = await Restaurant.findByPk(restaurantId, { include: [FiscalData] });
-        if (!restaurant || !restaurant.FiscalDatum) return res.status(404).json({ success: false, message: 'Datos fiscales no encontrados.' });
+        const fiscalRecord = restaurant?.FiscalDatum || restaurant?.FiscalData;
+        if (!restaurant || !fiscalRecord) {
+            return res.status(404).json({ success: false, message: 'Datos fiscales del restaurante no encontrados.' });
+        }
 
-        const detailsQuery = `SELECT cd.cantidad, cd.precio, p.descripcion FROM cheqdet cd JOIN Productos p ON cd.idproducto = p.idproducto WHERE cd.movimiento = '${ticket.id.replace(/'/g, "''")}'`;
+        const safeTicketId = String(ticket.id).trim().replace(/'/g, "''");
+        const detailsQuery = `SELECT cd.cantidad, cd.precio, p.descripcion FROM cheqdet cd JOIN Productos p ON cd.idproducto = p.idproducto WHERE cd.movimiento = '${safeTicketId}'`;
         let ticketDetails;
 
         if (restaurant.connectionMethod === 'agent') {
@@ -932,46 +1142,75 @@ restaurantRouter.post('/portal/:restaurantId/generate-invoice', async (req, res)
             });
             ticketDetails = await commandPromise;
         } else {
-            const pool = await getConnectedPool({
-                user: restaurant.connectionUser, password: restaurant.connectionPassword,
-                server: restaurant.connectionHost, database: restaurant.connectionDbName, port: restaurant.connectionPort,
+            return res.status(501).json({
+                success: false,
+                message: 'La generación de facturas desde el portal requiere el Agente NextFactura conectado.'
             });
-            const result = await pool.request().query(detailsQuery);
-            ticketDetails = result.recordset;
-            await pool.close();
         }
 
-        if (!ticketDetails || ticketDetails.length === 0) return res.status(404).json({ success: false, message: 'Sin productos.' });
+        if (!ticketDetails || ticketDetails.length === 0) {
+            return res.status(404).json({ success: false, message: 'No se encontraron conceptos para este ticket.' });
+        }
 
-        const certBase64 = await getFileAsBase64(restaurant.FiscalDatum.csdCertificateUrl);
-        const keyBase64 = await getFileAsBase64(restaurant.FiscalDatum.csdKeyUrl);
-        
-        const pacServiceUrl = process.env.PAC_SERVICE_URL || 'http://pac-service:4005';
+        const certBase64 = await getFileAsBase64(fiscalRecord.csdCertificateUrl);
+        const keyBase64 = await getFileAsBase64(fiscalRecord.csdKeyUrl);
+
+        // Extraer código postal de la dirección fiscal del emisor si no viene explícito
+        const extractedZip = (String(fiscalRecord.fiscalAddress || '').match(/\b\d{5}\b/) || [])[0] || '00000';
+        const pacServiceUrl = process.env.PAC_SERVICE_URL || 'http://pac-service:3005';
         const pacResponse = await fetch(`${pacServiceUrl}/stamp`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'X-Internal-Secret': process.env.INTERNAL_SECRET_KEY },
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Internal-Secret': process.env.INTERNAL_SECRET_KEY
+            },
             body: JSON.stringify({
-                ticket, ticketDetails, clientFiscalData,
-                restaurantFiscalData: { ...restaurant.FiscalDatum.toJSON(), userId: restaurant.userId, id: restaurant.id },
-                csd: { certBase64, keyBase64, password: restaurant.FiscalDatum.csdPassword }
+                ticket,
+                ticketDetails,
+                clientFiscalData,
+                restaurantFiscalData: {
+                    ...fiscalRecord.toJSON(),
+                    zipCode: fiscalRecord.zipCode || extractedZip,
+                    userId: restaurant.userId,
+                    id: restaurant.id
+                },
+                csd: { certBase64, keyBase64, password: fiscalRecord.csdPassword }
             })
         });
 
         const invoiceResult = await pacResponse.json();
         if (!pacResponse.ok) throw new Error(invoiceResult.message || 'Error de timbrado.');
 
-        const notificationServiceUrl = process.env.NOTIFICATION_SERVICE_URL || 'http://notification-service:4007';
-        await fetch(`${notificationServiceUrl}/send-invoice`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                recipientEmail: clientFiscalData.email, pdfBase64: invoiceResult.pdf, xmlBase64: invoiceResult.xml,
-                clientName: clientFiscalData.razonSocial, restaurantName: restaurant.name
-            })
-        });
+        const notificationServiceUrl = process.env.NOTIFICATION_SERVICE_URL || 'http://notification-service:4005';
+        try {
+            await fetch(`${notificationServiceUrl}/send-invoice`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Internal-Secret': process.env.INTERNAL_SECRET_KEY
+                },
+                body: JSON.stringify({
+                    recipientEmail: clientFiscalData.email,
+                    pdfBase64: invoiceResult.pdf,
+                    xmlBase64: invoiceResult.xml,
+                    clientName: clientFiscalData.razonSocial,
+                    restaurantName: restaurant.name
+                })
+            });
+        } catch (emailErr) {
+            console.error('[Restaurant-Service /generate-invoice] Error enviando correo (factura ya timbrada):', emailErr.message);
+        }
         
-        res.status(200).json({ success: true, message: `Generada y enviada.`, invoiceId: invoiceResult.uuid });
+        res.status(200).json({
+            success: true,
+            message: 'Factura generada y enviada exitosamente.',
+            invoiceId: invoiceResult.uuid,
+            uuid: invoiceResult.uuid,
+            pdfBase64: invoiceResult.pdf,
+            xmlBase64: invoiceResult.xml
+        });
     } catch (error) {
+        console.error('[Restaurant-Service /generate-invoice] Error:', error);
         res.status(500).json({ success: false, message: error.message });
     }
 });

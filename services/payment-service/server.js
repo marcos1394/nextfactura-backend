@@ -21,9 +21,11 @@ app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser()); // <-- Usa el middleware
 
 // --- CONFIGURACIÓN DEL ROUTER PARA CONECTAR CON EL API GATEWAY ---
-// El Gateway redirige /api/payments/* hacia aquí, por lo que agrupamos todo en este Router
+// Montaje dual: soporta tanto rutas con prefijo /api/payments (llamadas directas)
+// como rutas en raíz / (cuando API Gateway elimina /api/payments)
 const paymentRouter = express.Router();
 app.use('/api/payments', paymentRouter);
+app.use('/', paymentRouter);
 
 // --- Inicialización de Servicios Externos ---
 const mpClient = new MercadoPagoConfig({ accessToken: process.env.MP_ACCESS_TOKEN });
@@ -178,11 +180,20 @@ const authenticateToken = async (req, res, next) => {
 
 // --- Middleware para proteger rutas de administración ---
 const authenticateAdmin = (req, res, next) => {
-    if (req.user && req.user.role === 'Admin') {
+    if (req.user && (req.user.role === 'Admin' || req.user.role === 'SuperAdmins')) {
         next();
     } else {
         res.status(403).json({ success: false, message: 'Acceso denegado. Se requiere rol de administrador.' });
     }
+};
+
+// --- Middleware para llamadas internas entre microservicios ---
+const authenticateService = (req, res, next) => {
+    const secretKey = req.headers['x-internal-secret'];
+    if (!secretKey || secretKey !== process.env.INTERNAL_SECRET_KEY) {
+        return res.status(403).json({ success: false, message: 'Acceso interno no autorizado.' });
+    }
+    next();
 };
 
 // Ruta base de estado para contenedores
@@ -236,7 +247,8 @@ paymentRouter.get('/plans', async (req, res) => {
 // POST /create-preference - Ruta protegida para crear una preferencia de pago
 paymentRouter.post('/create-preference', authenticateToken, async (req, res) => {
     const { planId, billingCycle, origin } = req.body;
-    const userId = req.body.userId || req.user?.id;
+    // Siempre usar el usuario autenticado del JWT para prevenir IDOR
+    const userId = req.user.id;
     const payerInfo = req.body.payerInfo || {
         email: req.user?.email || 'cliente@nextmanager.com.mx',
         name: req.user?.name || 'Cliente',
@@ -388,14 +400,18 @@ paymentRouter.post('/webhook/mercadopago', async (req, res) => {
                 purchase.timbres_allocated = timbresToAllocate; 
                 
                 const expiration = new Date();
-                expiration.setFullYear(expiration.getFullYear() + 1);
+                if (purchase.period === 'monthly') {
+                    expiration.setMonth(expiration.getMonth() + 1);
+                } else {
+                    expiration.setFullYear(expiration.getFullYear() + 1);
+                }
                 purchase.expirationDate = expiration;
                 
                 await purchase.save();
                 
                 console.log(`[Webhook] Compra ${purchase.id} para usuario ${purchase.userId} activada exitosamente.`);
 
-                const userEmail = paymentDetails.payer.email;
+                const userEmail = paymentDetails.payer?.email;
                 if (userEmail) {
                     const emailHtml = `<h1>¡Gracias por tu compra!</h1>
                                        <p>Tu plan <strong>${planDetails.name}</strong> ha sido activado.</p>
@@ -403,6 +419,11 @@ paymentRouter.post('/webhook/mercadopago', async (req, res) => {
                                        <p>Estará vigente hasta el: ${purchase.expirationDate.toLocaleDateString('es-MX')}.</p>`;
                     sendEmail(userEmail, 'Confirmación de tu plan en NextManager', emailHtml);
                 }
+            } else if (paymentDetails.status === 'rejected' && purchase.status === 'pending_payment') {
+                purchase.status = 'rejected';
+                purchase.paymentId = paymentDetails.id.toString();
+                await purchase.save();
+                console.log(`[Webhook] Compra ${purchase.id} marcada como rechazada.`);
             } else {
                 console.log(`[Webhook] Estado de pago no relevante (${paymentDetails.status}) para la compra ${purchase.id}.`);
             }
@@ -415,7 +436,7 @@ paymentRouter.post('/webhook/mercadopago', async (req, res) => {
 });
 
 // POST /internal/use-stamp - Descontar timbres fiscalizables
-paymentRouter.post('/internal/use-stamp', async (req, res) => {
+paymentRouter.post('/internal/use-stamp', authenticateService, async (req, res) => {
     const { userId } = req.body;
 
     if (!userId) {
@@ -444,6 +465,34 @@ paymentRouter.post('/internal/use-stamp', async (req, res) => {
         await transaction.rollback();
         console.error('[Payment-Service /internal/use-stamp] Error:', error);
         res.status(500).json({ success: false, message: 'Error al procesar el timbre.' });
+    }
+});
+
+// POST /internal/refund-stamp - Reembolsar timbre si el PAC falla
+paymentRouter.post('/internal/refund-stamp', authenticateService, async (req, res) => {
+    const { userId } = req.body;
+
+    if (!userId) {
+        return res.status(400).json({ success: false, message: 'userId es requerido.' });
+    }
+
+    const transaction = await sequelize.transaction();
+    try {
+        const purchase = await PlanPurchase.findOne({
+            where: { userId, status: 'active' },
+            transaction
+        });
+
+        if (purchase && purchase.timbres_used > 0) {
+            purchase.timbres_used -= 1;
+            await purchase.save({ transaction });
+        }
+        await transaction.commit();
+        res.status(200).json({ success: true, remaining: purchase ? purchase.timbres_allocated - purchase.timbres_used : 0 });
+    } catch (error) {
+        await transaction.rollback();
+        console.error('[Payment-Service /internal/refund-stamp] Error:', error);
+        res.status(500).json({ success: false, message: 'Error al reembolsar el timbre.' });
     }
 });
 

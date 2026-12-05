@@ -6,9 +6,20 @@ const cors = require('cors');
 const jwt = require('jsonwebtoken');
 const sql = require('mssql');
 const { createClient } = require('redis');
-const { v4: uuidv4 } = require('uuid');
+const crypto = require('crypto');
+const uuidv4 = () => crypto.randomUUID();
 const logger = require('./logger');
 const cookieParser = require('cookie-parser');
+
+const isOwnerOrSuperAdmin = (restaurant, user) =>
+    Boolean(restaurant && user && (restaurant.userId === user.id || user.role === 'SuperAdmins'));
+
+const sanitizeSqlDate = (val) => {
+    const str = String(val || '').trim();
+    return /^\d{4}-\d{2}-\d{2}$/.test(str) ? str : null;
+};
+
+const sanitizeSqlLiteral = (val) => String(val ?? '').replace(/'/g, "''");
 
 const app = express();
 app.use(cors());
@@ -103,6 +114,9 @@ const dataQueryHandler = (query, queryType) => async (req, res) => {
             throw new Error('No se pudo obtener la información del restaurante o no está autorizado.');
         }
         const restaurant = restaurantData.restaurant;
+        if (!isOwnerOrSuperAdmin(restaurant, req.user)) {
+            return res.status(403).json({ success: false, message: 'No tienes permiso para acceder a este restaurante.' });
+        }
 
         if (restaurant.connectionMethod === 'agent') {
             const correlationId = uuidv4();
@@ -272,6 +286,9 @@ app.get('/reports/:restaurantId', authenticateToken, async (req, res) => {
             throw new Error('No se pudo obtener la información del restaurante.');
         }
         const restaurant = restaurantData.restaurant;
+        if (!isOwnerOrSuperAdmin(restaurant, req.user)) {
+            return res.status(403).json({ success: false, message: 'No tienes permiso para acceder a este restaurante.' });
+        }
 
         let results;
         if (restaurant.connectionMethod === 'agent') {
@@ -570,6 +587,9 @@ app.get('/dashboard/:restaurantId/corte-completo', authenticateToken, async (req
             return res.status(404).json({ success: false, message: 'Restaurante no encontrado.' });
         }
         const restaurant = restaurantData.restaurant;
+        if (!isOwnerOrSuperAdmin(restaurant, req.user)) {
+            return res.status(403).json({ success: false, message: 'No tienes permiso para acceder a este restaurante.' });
+        }
 
         // 1. SQL RESUMEN, CAJA Y AUDITORÍA GENERAL
         const sqlResumen = `
@@ -1003,6 +1023,9 @@ app.get('/dashboard/:restaurantId/mesas-turno', authenticateToken, async (req, r
             return res.status(404).json({ success: false, message: 'Restaurante no encontrado.' });
         }
         const restaurant = restaurantData.restaurant;
+        if (!isOwnerOrSuperAdmin(restaurant, req.user)) {
+            return res.status(403).json({ success: false, message: 'No tienes permiso para acceder a este restaurante.' });
+        }
 
         const sql = `
             DECLARE @turno INT = (SELECT TOP 1 idturno FROM turnos ORDER BY idturno DESC);
@@ -1152,9 +1175,13 @@ app.get('/dashboard/:restaurantId/cuenta/:folio', authenticateToken, async (req,
             return res.status(404).json({ success: false, message: 'Restaurante no encontrado.' });
         }
         const restaurant = restaurantData.restaurant;
+        if (!isOwnerOrSuperAdmin(restaurant, req.user)) {
+            return res.status(403).json({ success: false, message: 'No tienes permiso para acceder a este restaurante.' });
+        }
 
+        const safeFolio = sanitizeSqlLiteral(folio);
         const sql = `
-            DECLARE @folio VARCHAR(50) = '${folio}';
+            DECLARE @folio VARCHAR(50) = '${safeFolio}';
 
             -- 1. INFO GENERAL DE LA CUENTA
             SELECT TOP 1
@@ -1321,6 +1348,9 @@ app.get('/dashboard/:restaurantId/meseros-turno', authenticateToken, async (req,
             return res.status(404).json({ success: false, message: 'Restaurante no encontrado.' });
         }
         const restaurant = restaurantData.restaurant;
+        if (!isOwnerOrSuperAdmin(restaurant, req.user)) {
+            return res.status(403).json({ success: false, message: 'No tienes permiso para acceder a este restaurante.' });
+        }
 
         const sql = `
             DECLARE @turno INT = (SELECT TOP 1 idturno FROM turnos ORDER BY idturno DESC);
@@ -1484,6 +1514,9 @@ app.get('/dashboard/:restaurantId/turnos', authenticateToken, async (req, res) =
             return res.status(404).json({ success: false, message: 'Restaurante no encontrado.' });
         }
         const restaurant = restaurantData.restaurant;
+        if (!isOwnerOrSuperAdmin(restaurant, req.user)) {
+            return res.status(403).json({ success: false, message: 'No tienes permiso para acceder a este restaurante.' });
+        }
 
         const sql = `
             DECLARE @turnoActual INT = (SELECT TOP 1 idturno FROM turnos ORDER BY idturno DESC);
@@ -1626,6 +1659,9 @@ app.get('/dashboard/:restaurantId/ventas', authenticateToken, async (req, res) =
             return res.status(404).json({ success: false, message: 'Restaurante no encontrado.' });
         }
         const restaurant = restaurantData.restaurant;
+        if (!isOwnerOrSuperAdmin(restaurant, req.user)) {
+            return res.status(403).json({ success: false, message: 'No tienes permiso para acceder a este restaurante.' });
+        }
 
         let sql = '';
 
@@ -1714,7 +1750,12 @@ app.get('/dashboard/:restaurantId/ventas', authenticateToken, async (req, res) =
             } else if (filtro === 'mes') {
                 dateCondition = "YEAR(c.fecha) = YEAR(GETDATE()) AND MONTH(c.fecha) = MONTH(GETDATE())";
             } else if (filtro === 'custom' && fechaInicio && fechaFin) {
-                dateCondition = `CAST(c.fecha AS DATE) >= '${fechaInicio}' AND CAST(c.fecha AS DATE) <= '${fechaFin}'`;
+                const safeInicio = sanitizeSqlDate(fechaInicio);
+                const safeFin = sanitizeSqlDate(fechaFin);
+                if (!safeInicio || !safeFin) {
+                    return res.status(400).json({ success: false, message: 'Formato de fecha inválido. Usa YYYY-MM-DD.' });
+                }
+                dateCondition = `CAST(c.fecha AS DATE) >= '${safeInicio}' AND CAST(c.fecha AS DATE) <= '${safeFin}'`;
             } else {
                 dateCondition = "c.fecha >= DATEADD(day, -30, GETDATE())";
             }
@@ -1863,6 +1904,9 @@ app.get('/dashboard/:restaurantId/productos-categoria', authenticateToken, async
             return res.status(404).json({ success: false, message: 'Restaurante no encontrado.' });
         }
         const restaurant = restaurantData.restaurant;
+        if (!isOwnerOrSuperAdmin(restaurant, req.user)) {
+            return res.status(403).json({ success: false, message: 'No tienes permiso para acceder a este restaurante.' });
+        }
 
         const sql = `
             DECLARE @turno INT = (SELECT TOP 1 idturno FROM turnos ORDER BY idturno DESC);
@@ -1992,6 +2036,9 @@ app.get('/dashboard/:restaurantId/reportes', authenticateToken, async (req, res)
             return res.status(404).json({ success: false, message: 'Restaurante no encontrado.' });
         }
         const restaurant = restaurantData.restaurant;
+        if (!isOwnerOrSuperAdmin(restaurant, req.user)) {
+            return res.status(403).json({ success: false, message: 'No tienes permiso para acceder a este restaurante.' });
+        }
 
         // 1. Cálculo de Rango de Fechas (YYYY-MM-DD)
         const hoy = new Date();
@@ -2012,8 +2059,13 @@ app.get('/dashboard/:restaurantId/reportes', authenticateToken, async (req, res)
             const d = new Date(hoy.getFullYear(), hoy.getMonth(), 1);
             fInicio = formatDateStr(d);
         } else if (filtro === 'custom' && fechaInicio && fechaFin) {
-            fInicio = fechaInicio;
-            fFin = fechaFin;
+            const safeInicio = sanitizeSqlDate(fechaInicio);
+            const safeFin = sanitizeSqlDate(fechaFin);
+            if (!safeInicio || !safeFin) {
+                return res.status(400).json({ success: false, message: 'Formato de fecha inválido. Usa YYYY-MM-DD.' });
+            }
+            fInicio = safeInicio;
+            fFin = safeFin;
         }
 
         // 2. Consulta SQL Consolidada para Business Intelligence (Cheques + Tempcheques)
@@ -2217,10 +2269,18 @@ app.get('/dashboard/:restaurantId/cortes', authenticateToken, async (req, res) =
             return res.status(404).json({ success: false, message: 'Restaurante no encontrado.' });
         }
         const restaurant = restaurantData.restaurant;
+        if (!isOwnerOrSuperAdmin(restaurant, req.user)) {
+            return res.status(403).json({ success: false, message: 'No tienes permiso para acceder a este restaurante.' });
+        }
 
         let whereClause = incluirAbierto === 'true' ? 'WHERE 1=1' : 'WHERE t.cierre IS NOT NULL';
         if (fechaInicio && fechaFin) {
-            whereClause += ` AND CAST(ISNULL(t.cierre, t.apertura) AS DATE) >= '${fechaInicio}' AND CAST(ISNULL(t.cierre, t.apertura) AS DATE) <= '${fechaFin}'`;
+            const safeInicio = sanitizeSqlDate(fechaInicio);
+            const safeFin = sanitizeSqlDate(fechaFin);
+            if (!safeInicio || !safeFin) {
+                return res.status(400).json({ success: false, message: 'Formato de fecha inválido. Usa YYYY-MM-DD.' });
+            }
+            whereClause += ` AND CAST(ISNULL(t.cierre, t.apertura) AS DATE) >= '${safeInicio}' AND CAST(ISNULL(t.cierre, t.apertura) AS DATE) <= '${safeFin}'`;
         }
 
         const sql = `
@@ -2299,6 +2359,9 @@ app.get('/dashboard/:restaurantId/cortes/:idturno', authenticateToken, async (re
             return res.status(404).json({ success: false, message: 'Restaurante no encontrado.' });
         }
         const restaurant = restaurantData.restaurant;
+        if (!isOwnerOrSuperAdmin(restaurant, req.user)) {
+            return res.status(403).json({ success: false, message: 'No tienes permiso para acceder a este restaurante.' });
+        }
 
         const parsedTurno = parseInt(idturno, 10);
         const turnoFilter = isNaN(parsedTurno) 
@@ -2493,7 +2556,7 @@ app.get('/dashboard/:restaurantId/cortes/:idturno', authenticateToken, async (re
             },
             auditoria: {
                 folio_inicial: folioInicial,
-                folio_final: folioFin,
+                folio_final: folioFinal,
                 total_tickets: totalTickets,
                 cancelaciones
             },

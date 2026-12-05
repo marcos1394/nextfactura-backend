@@ -6,10 +6,18 @@ const multer = require('multer');
 const crypto = require('crypto');
 const mime = require('mime-types');
 
+let RestaurantModel = null;
+let FiscalDataModel = null;
+
+const setModels = ({ Restaurant, FiscalData }) => {
+    RestaurantModel = Restaurant;
+    FiscalDataModel = FiscalData;
+};
+
 // Crear directorios seguros
 const createSecureDirectories = async () => {
     const baseDir = path.join(__dirname, 'secure_uploads');
-    const publicDir = path.join(baseDir, 'public'); // Solo logos
+    const publicDir = path.join(baseDir, 'public'); // Logos y fondos del portal
     const privateDir = path.join(baseDir, 'private'); // Certificados CSD
     
     await fs.mkdir(baseDir, { recursive: true, mode: 0o750 });
@@ -21,19 +29,25 @@ const createSecureDirectories = async () => {
 const FILE_CONFIGS = {
     logo: {
         allowedTypes: ['image/jpeg', 'image/png', 'image/webp'],
-        maxSize: 2 * 1024 * 1024, // 2MB
+        maxSize: 5 * 1024 * 1024, // 5MB
+        isPublic: true,
+        directory: 'public'
+    },
+    backgroundImage: {
+        allowedTypes: ['image/jpeg', 'image/png', 'image/webp'],
+        maxSize: 5 * 1024 * 1024, // 5MB
         isPublic: true,
         directory: 'public'
     },
     csdCertificate: {
-        allowedTypes: ['application/x-x509-ca-cert', 'application/pkix-cert', 'text/plain'],
-        maxSize: 10 * 1024, // 10KB
+        allowedTypes: ['application/x-x509-ca-cert', 'application/pkix-cert', 'application/octet-stream', 'text/plain'],
+        maxSize: 50 * 1024, // 50KB
         isPublic: false,
         directory: 'private'
     },
     csdKey: {
         allowedTypes: ['application/pkcs8', 'application/x-pem-file', 'text/plain', 'application/octet-stream'],
-        maxSize: 10 * 1024, // 10KB
+        maxSize: 50 * 1024, // 50KB
         isPublic: false,
         directory: 'private'
     }
@@ -51,26 +65,28 @@ const validateFile = (fieldName, file) => {
         throw new Error(`Tipo de archivo inválido para ${fieldName}. Permitidos: ${config.allowedTypes.join(', ')}`);
     }
     
-    // Validar tamaño
-    if (file.size > config.maxSize) {
+    // Validar tamaño (cuando multer ya lo calculó)
+    if (typeof file.size === 'number' && file.size > config.maxSize) {
         throw new Error(`Archivo ${fieldName} excede el tamaño máximo de ${config.maxSize} bytes`);
     }
     
     // Validar extensión (doble verificación)
-    const allowedExtensions = config.allowedTypes.map(type => mime.extension(type)).filter(Boolean);
-    const fileExtension = path.extname(file.originalname).toLowerCase().slice(1);
+    const allowedExtensions = config.allowedTypes.map(type => mime.extension(type)).filter(Boolean);
+    const fileExtension = path.extname(file.originalname).toLowerCase().slice(1);
 
-    // ---> SOLUCIÓN: Añadir manualmente la extensión .key si el campo es csdKey <---
-    if (fieldName === 'csdKey') {
-        if (!allowedExtensions.includes('key')) {
-            allowedExtensions.push('key');
-        }
+    if (fieldName === 'csdKey' && !allowedExtensions.includes('key')) {
+        allowedExtensions.push('key', 'pem');
     }
-    
-    if (!allowedExtensions.includes(fileExtension)) {
-        throw new Error(`Extensión de archivo inválida para ${fieldName}`);
-    }
-    
+    if (fieldName === 'csdCertificate' && !allowedExtensions.includes('cer')) {
+        allowedExtensions.push('cer', 'crt');
+    }
+    if ((fieldName === 'logo' || fieldName === 'backgroundImage') && !allowedExtensions.includes('jpg')) {
+        allowedExtensions.push('jpg');
+    }
+
+    if (!allowedExtensions.includes(fileExtension)) {
+        throw new Error(`Extensión de archivo inválida para ${fieldName}`);
+    }
 };
 
 // Generador de nombres seguros
@@ -107,8 +123,8 @@ const secureStorage = multer.diskStorage({
 const secureUpload = multer({
     storage: secureStorage,
     limits: {
-        fileSize: 2 * 1024 * 1024, // 2MB máximo por archivo
-        files: 3, // Máximo 3 archivos
+        fileSize: 5 * 1024 * 1024, // 5MB máximo por archivo
+        files: 4, // Máximo 4 archivos
         fields: 10, // Máximo 10 campos de texto
         fieldNameSize: 50, // Máximo 50 caracteres para nombres de campo
         fieldSize: 1024 * 1024 // 1MB para campos de texto
@@ -161,7 +177,10 @@ const servePrivateFile = async (req, res) => {
         const userId = req.user.id;
         
         // Verificar que el usuario es dueño del restaurante
-        const restaurant = await Restaurant.findOne({ where: { id: restaurantId, userId } });
+        if (!RestaurantModel) {
+            return res.status(500).json({ success: false, message: 'Modelo de restaurante no inicializado' });
+        }
+        const restaurant = await RestaurantModel.findOne({ where: { id: restaurantId, userId } });
         if (!restaurant) {
             return res.status(404).json({ success: false, message: 'Restaurante no encontrado' });
         }
@@ -201,8 +220,9 @@ const cleanupOrphanFiles = async () => {
         const privateFiles = await fs.readdir(privateDir);
         
         // Obtener todos los archivos referenciados en la BD
-        const restaurants = await Restaurant.findAll({ attributes: ['logoUrl'] });
-        const fiscalData = await FiscalData.findAll({ attributes: ['csdCertificateUrl', 'csdKeyUrl'] });
+        if (!RestaurantModel || !FiscalDataModel) return;
+        const restaurants = await RestaurantModel.findAll({ attributes: ['logoUrl'] });
+        const fiscalData = await FiscalDataModel.findAll({ attributes: ['csdCertificateUrl', 'csdKeyUrl'] });
         
         const referencedFiles = new Set();
         
@@ -247,8 +267,9 @@ const cleanupOrphanFiles = async () => {
 // Función para eliminar archivos de un restaurante
 const deleteRestaurantFiles = async (restaurantId) => {
     try {
-        const restaurant = await Restaurant.findByPk(restaurantId);
-        const fiscalData = await FiscalData.findOne({ where: { restaurantId } });
+        if (!RestaurantModel || !FiscalDataModel) return;
+        const restaurant = await RestaurantModel.findByPk(restaurantId);
+        const fiscalData = await FiscalDataModel.findOne({ where: { restaurantId } });
         
         const filesToDelete = [];
         
@@ -291,6 +312,7 @@ const deleteRestaurantFiles = async (restaurantId) => {
 };
 
 module.exports = {
+    setModels,
     secureUpload,
     servePublicFile,
     servePrivateFile,

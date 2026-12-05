@@ -29,10 +29,33 @@ app.use(cookieParser()); // Usa el middleware
 
 // --- CONFIGURACIÓN DEL ROUTER PARA CONECTAR CON EL API GATEWAY ---
 // El Gateway redirige /api/auth/* hacia aquí, por lo que agrupamos todo en este Router
+app.use(passport.initialize());
 const authRouter = express.Router();
 app.use('/api/auth', authRouter);
 
-//app.use(passport.initialize());
+// Helper para dominio de cookies compatible con nextmanager.com.mx, nextfactura.com.mx y local
+const getCookieOptions = (req, maxAge, extraPath = '/') => {
+    const isProduction = process.env.NODE_ENV === 'production';
+    let domain;
+    if (isProduction) {
+        const host = (req.headers['x-forwarded-host'] || req.hostname || '').toLowerCase().split(':')[0];
+        if (process.env.COOKIE_DOMAIN) {
+            domain = process.env.COOKIE_DOMAIN;
+        } else if (host === 'nextmanager.com.mx' || host.endsWith('.nextmanager.com.mx')) {
+            domain = '.nextmanager.com.mx';
+        } else if (host === 'nextfactura.com.mx' || host.endsWith('.nextfactura.com.mx')) {
+            domain = '.nextfactura.com.mx';
+        }
+    }
+    return {
+        httpOnly: true,
+        secure: isProduction,
+        sameSite: 'lax',
+        ...(domain ? { domain } : {}),
+        path: extraPath,
+        maxAge
+    };
+};
 
 
 // --- Inicialización de Servicios Externos ---
@@ -52,18 +75,26 @@ redisClient.connect().catch(err => {
     console.error('[Redis] No se pudo conectar a Redis. Las funciones de logout no estarán disponibles.', err);
 });
 
-if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
+const isGoogleAuthEnabled = Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
+
+if (isGoogleAuthEnabled) {
     passport.use(new GoogleStrategy({
         clientID: process.env.GOOGLE_CLIENT_ID,
         clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-        callbackURL: "/auth/google/callback" // El Gateway redirigirá a esta ruta interna
+        callbackURL: process.env.GOOGLE_CALLBACK_URL || '/api/auth/google/callback'
       },
       async (accessToken, refreshToken, profile, done) => {
         try {
-            const [user, created] = await User.findOrCreate({
-                where: { email: profile.emails[0].value },
+            const email = profile.emails?.[0]?.value?.toLowerCase().trim();
+            if (!email) {
+                return done(new Error('Google no devolvió un correo electrónico válido.'), null);
+            }
+            const randomPassword = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
+            const [user] = await User.findOrCreate({
+                where: { email },
                 defaults: {
-                    name: profile.displayName,
+                    name: profile.displayName || email.split('@')[0],
+                    password: randomPassword,
                     isEmailVerified: true // El email de Google ya está verificado
                 }
             });
@@ -398,7 +429,7 @@ authRouter.post('/test-crash', (req, res) => {
 
 // POST /register
 authRouter.post('/register', async (req, res) => {
-    const { name, email, password, restaurantName } = req.body;
+    const { name, email, password, restaurantName, phoneNumber } = req.body;
 
     if (!email || !password || !name || !restaurantName) {
         return res.status(400).json({ success: false, message: 'Todos los campos son requeridos.' });
@@ -414,7 +445,8 @@ authRouter.post('/register', async (req, res) => {
             name,
             email: email.toLowerCase().trim(),
             password: hashedPassword,
-            restaurantName
+            restaurantName,
+            ...(phoneNumber ? { phoneNumber: String(phoneNumber).trim() } : {})
         }, { transaction });
 
         // 2. Crear la Sucursal/Restaurante vinculado al usuario en la tabla 'restaurants'
@@ -427,7 +459,7 @@ authRouter.post('/register', async (req, res) => {
 
         // 3. Generar Tokens (JWT)
         const accessToken = jwt.sign(
-            { id: user.id, role: user.role },
+            { id: user.id, email: user.email, role: user.role },
             process.env.JWT_SECRET,
             { expiresIn: '15m' }
         );
@@ -446,26 +478,8 @@ authRouter.post('/register', async (req, res) => {
         }, { transaction });
 
         // 5. Configurar Cookies
-        const isProduction = process.env.NODE_ENV === 'production';
-        const domain = isProduction ? '.nextmanager.com.mx' : undefined;
-
-        res.cookie('accessToken', `Bearer ${accessToken}`, {
-            httpOnly: true,
-            secure: isProduction,
-            sameSite: 'lax',
-            domain: domain,
-            path: '/',
-            maxAge: 15 * 60 * 1000
-        });
-
-        res.cookie('refreshToken', refreshToken, {
-            httpOnly: true,
-            secure: isProduction,
-            sameSite: 'lax',
-            domain: domain,
-            path: '/',
-            maxAge: 7 * 24 * 60 * 60 * 1000
-        });
+        res.cookie('accessToken', `Bearer ${accessToken}`, getCookieOptions(req, 15 * 60 * 1000));
+        res.cookie('refreshToken', refreshToken, getCookieOptions(req, 7 * 24 * 60 * 60 * 1000));
 
         // 6. Confirmar Transacción
         await transaction.commit();
@@ -535,17 +549,20 @@ authRouter.post('/password/change', authenticateToken, async (req, res) => {
 
 // POST /password/forgot
 authRouter.post('/password/forgot', async (req, res) => {
-    const { email } = req.body;
+    const { email } = req.body || {};
+    if (!email || typeof email !== 'string') {
+        return res.status(400).json({ success: false, message: 'El correo electrónico es requerido.' });
+    }
     try {
-        const user = await User.findOne({ where: { email: email.toLowerCase() } });
+        const user = await User.findOne({ where: { email: email.toLowerCase().trim() } });
         if (user) {
             const resetToken = crypto.randomBytes(32).toString('hex');
-            console.log('--- TOKEN DE RESETEO PARA PRUEBAS ---:', resetToken);
 
             user.passwordResetToken = crypto.createHash('sha256').update(resetToken).digest('hex');
             user.passwordResetExpires = Date.now() + 10 * 60 * 1000; // 10 minutos de validez
             await user.save();
-            const resetUrl = `${process.env.CLIENT_URL_PROD}/reset-password?token=${resetToken}`;
+            const baseUrl = process.env.CLIENT_URL_PROD || 'https://nextmanager.com.mx';
+            const resetUrl = `${baseUrl}/reset-password?token=${resetToken}`;
             const emailHtml = `<h1>Restablecimiento de Contraseña</h1><p>Recibiste este correo porque solicitaste restablecer tu contraseña. Haz clic en el siguiente enlace para continuar:</p><a href="${resetUrl}" style="color: blue;">${resetUrl}</a><p>Si no solicitaste esto, ignora este correo. El enlace expira en 10 minutos.</p>`;
             sendEmail(user.email, 'Restablecimiento de Contraseña para NextManager', emailHtml).catch(console.error);
         }
@@ -632,18 +649,8 @@ authRouter.post('/refresh-token', async (req, res) => {
         const accessTokenPayload = { id: userId, email: userEmail, role: userRole };
         const newAccessToken = jwt.sign(accessTokenPayload, process.env.JWT_SECRET, { expiresIn: '15m' });
 
-        const isProduction = process.env.NODE_ENV === 'production';
-        const domain = isProduction ? '.nextmanager.com.mx' : undefined;
-
         // Actualizar también la cookie accessToken por si la app usa cookies
-        res.cookie('accessToken', `Bearer ${newAccessToken}`, {
-            httpOnly: true,
-            secure: true,
-            sameSite: 'lax',
-            domain,
-            path: '/',
-            maxAge: 15 * 60 * 1000
-        });
+        res.cookie('accessToken', `Bearer ${newAccessToken}`, getCookieOptions(req, 15 * 60 * 1000));
 
         return res.status(200).json({
             success: true,
@@ -744,23 +751,56 @@ authRouter.post('/notifications/register-token', authenticateToken, async (req, 
     }
 });
 
-// --- Rutas para Social Login ---
-authRouter.get('/auth/google', passport.authenticate('google', { scope: ['profile', 'email'] }));
+// --- Rutas para Social Login (rutas reales: /api/auth/google y /api/auth/google/callback) ---
+authRouter.get('/google', (req, res, next) => {
+    if (!isGoogleAuthEnabled) {
+        return res.status(503).json({ success: false, message: 'El inicio de sesión con Google no está configurado en el servidor.' });
+    }
+    return passport.authenticate('google', { scope: ['profile', 'email'] })(req, res, next);
+});
 
-authRouter.get('/auth/google/callback', passport.authenticate('google', { session: false, failureRedirect: '/login/failed' }),
-  (req, res) => {
-    const tokenPayload = { id: req.user.id, email: req.user.email, role: req.user.role };
-    const token = jwt.sign(tokenPayload, process.env.JWT_SECRET, { expiresIn: '7d' });
-    res.redirect(`${process.env.CLIENT_URL_PROD}/auth/success?token=${token}`);
-  }
-);
+authRouter.get('/google/callback', (req, res, next) => {
+    if (!isGoogleAuthEnabled) {
+        return res.redirect(`${process.env.CLIENT_URL_PROD || ''}/login?error=google_disabled`);
+    }
+    return passport.authenticate('google', { session: false, failureRedirect: `${process.env.CLIENT_URL_PROD || ''}/login?error=google_failed` })(req, res, next);
+}, async (req, res) => {
+    try {
+        const accessToken = jwt.sign(
+            { id: req.user.id, email: req.user.email, role: req.user.role },
+            process.env.JWT_SECRET,
+            { expiresIn: '15m' }
+        );
+        const refreshToken = jwt.sign(
+            { id: req.user.id },
+            process.env.JWT_REFRESH_SECRET,
+            { expiresIn: '7d' }
+        );
+        const hashedRefreshToken = await bcrypt.hash(refreshToken, 10);
+        await RefreshToken.create({
+            userId: req.user.id,
+            token: hashedRefreshToken,
+            expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+        });
+
+        res.cookie('accessToken', `Bearer ${accessToken}`, getCookieOptions(req, 15 * 60 * 1000));
+        res.cookie('refreshToken', refreshToken, getCookieOptions(req, 7 * 24 * 60 * 60 * 1000));
+        res.redirect(`${process.env.CLIENT_URL_PROD || ''}/dashboard`);
+    } catch (error) {
+        console.error('[Auth-Service /google/callback] Error:', error);
+        res.redirect(`${process.env.CLIENT_URL_PROD || ''}/login?error=google_error`);
+    }
+});
 
 // POST /login
 authRouter.post('/login', async (req, res) => {
-    const { email, password } = req.body;
+    const { email, password } = req.body || {};
+    if (!email || !password) {
+        return res.status(400).json({ success: false, message: 'Correo electrónico y contraseña requeridos.' });
+    }
     
     try {
-        const user = await User.findOne({ where: { email: email.toLowerCase() } });
+        const user = await User.findOne({ where: { email: email.toLowerCase().trim() } });
         if (!user) {
             return res.status(401).json({ success: false, message: 'Credenciales inválidas.' });
         }
@@ -792,28 +832,9 @@ authRouter.post('/login', async (req, res) => {
             expiresAt: expirationDate
         });
 
-        // --- CONFIGURACIÓN DE COOKIES CORREGIDA ---
-        const isProduction = process.env.NODE_ENV === 'production';
-        const domain = isProduction ? '.nextmanager.com.mx' : undefined;
-
         // 3. Establecer las Cookies Seguras para la Web
-        res.cookie('accessToken', `Bearer ${accessToken}`, {
-            httpOnly: true,
-            secure: isProduction,
-            sameSite: 'lax',
-            domain: domain,
-            path: '/', 
-            maxAge: 15 * 60 * 1000 
-        });
-        
-        res.cookie('refreshToken', refreshToken, {
-            httpOnly: true,
-            secure: isProduction,
-            sameSite: 'lax',
-            domain: domain,
-            path:'/',
-            maxAge: 7 * 24 * 60 * 60 * 1000 
-        });
+        res.cookie('accessToken', `Bearer ${accessToken}`, getCookieOptions(req, 15 * 60 * 1000));
+        res.cookie('refreshToken', refreshToken, getCookieOptions(req, 7 * 24 * 60 * 60 * 1000));
 
         const userResponse = user.toJSON();
         delete userResponse.password;
@@ -868,12 +889,20 @@ authRouter.post('/2fa/verify', authenticateToken, async (req, res) => {
     }
 });
 
-// POST /2fa/validate
+// POST /2fa/validate (requiere contraseña válida además del código TOTP para evitar bypass)
 authRouter.post('/2fa/validate', async (req, res) => {
-    const { email, token } = req.body;
+    const { email, password, token } = req.body || {};
+    if (!email || !password || !token) {
+        return res.status(400).json({ success: false, message: 'Correo, contraseña y código 2FA son requeridos.' });
+    }
     try {
-        const user = await User.findOne({ where: { email: email.toLowerCase() } });
+        const user = await User.findOne({ where: { email: email.toLowerCase().trim() } });
         if (!user || !user.isTwoFactorEnabled) return res.status(401).json({ success: false, message: '2FA no está habilitado para este usuario.' });
+
+        const passwordValid = await bcrypt.compare(password, user.password);
+        if (!passwordValid) {
+            return res.status(401).json({ success: false, message: 'Credenciales inválidas.' });
+        }
         
         if (!authenticator.verify({ token, secret: user.twoFactorSecret })) {
             return res.status(401).json({ success: false, message: 'Código de autenticación inválido.' });
@@ -915,27 +944,39 @@ authRouter.get('/account-details', authenticateToken, async (req, res) => {
             fiscalData = await FiscalData.findOne({ where: { restaurantId: primaryRestaurantId } });
         }
 
+        const allocated = activeSubscription ? Number(activeSubscription.timbres_allocated || 0) : 0;
+        const used = activeSubscription ? Number(activeSubscription.timbres_used || 0) : 0;
+        const usagePercentage = allocated > 0 ? Math.min(100, Math.round((used / allocated) * 100)) : 0;
+
         const accountData = {
+            // Campos aditivos en raíz para compatibilidad web (sin afectar nextmanager)
+            role: user.role,
+            emailVerified: Boolean(user.isEmailVerified),
+            isTwoFactorEnabled: Boolean(user.isTwoFactorEnabled),
             profile: {
                 id: user.id,
                 name: user.name,
                 email: user.email,
-                avatarUrl: user.avatarUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(user.name)}&background=random`,
+                role: user.role,
+                emailVerified: Boolean(user.isEmailVerified),
+                avatarUrl: user.avatarUrl || `https://ui-avatars.com/api/?name=${encodeURIComponent(user.name || user.email)}&background=random`,
                 memberSince: user.createdAt,
             },
             billing: {
                 rfc: fiscalData ? fiscalData.rfc : 'No disponible',
+                razonSocial: fiscalData ? (fiscalData.businessName || 'No disponible') : 'No disponible',
                 fiscalAddress: fiscalData ? fiscalData.fiscalAddress : 'No disponible',
-                paymentMethod: activeSubscription ? activeSubscription.paymentMethod : 'No disponible',
+                paymentMethod: activeSubscription ? (activeSubscription.paymentProvider || activeSubscription.paymentMethod || 'MercadoPago') : 'No disponible',
                 nextBillingDate: activeSubscription ? activeSubscription.expirationDate : 'No disponible',
             },
             plan: {
                 name: activeSubscription ? activeSubscription.planName : 'Sin Plan Activo',
                 price: activeSubscription ? activeSubscription.price : 0,
                 period: activeSubscription ? activeSubscription.period : 'N/A',
-                usagePercentage: activeSubscription 
-                    ? ((activeSubscription.timbres_used / activeSubscription.timbres_allocated) * 100).toFixed(0) 
-                    : 0,
+                nextBillingDate: activeSubscription ? activeSubscription.expirationDate : null,
+                usageCount: used,
+                usageLimit: allocated,
+                usagePercentage: String(usagePercentage),
             },
             restaurants: restaurants || []
         };
@@ -982,36 +1023,30 @@ authRouter.post('/logout', async (req, res) => {
             }
         }
 
-        const isProduction = process.env.NODE_ENV === 'production';
-        const domain = isProduction ? '.nextmanager.com.mx' : undefined;
+        // Revocar refresh token en DB si se envió en cookie o body
+        const incomingRefresh = req.body?.refreshToken || req.cookies?.refreshToken;
+        if (incomingRefresh) {
+            try {
+                const cleanRefresh = incomingRefresh.startsWith('Bearer ') ? incomingRefresh.slice(7).trim() : incomingRefresh.trim();
+                const decodedRefresh = jwt.verify(cleanRefresh, process.env.JWT_REFRESH_SECRET, { ignoreExpiration: true });
+                if (decodedRefresh?.id) {
+                    const tokens = await RefreshToken.findAll({ where: { userId: decodedRefresh.id } });
+                    for (const record of tokens) {
+                        if (await bcrypt.compare(cleanRefresh, record.token)) {
+                            await record.destroy();
+                            break;
+                        }
+                    }
+                }
+            } catch (_) {
+                // Ignorar errores al limpiar refresh token
+            }
+        }
 
         // 2. Limpiar cookies tanto en raíz como en subrutas
-        res.cookie('accessToken', '', {
-            httpOnly: true,
-            secure: true,
-            sameSite: 'lax',
-            domain,
-            path: '/',
-            maxAge: 0
-        });
-
-        res.cookie('refreshToken', '', {
-            httpOnly: true,
-            secure: true,
-            sameSite: 'lax',
-            domain,
-            path: '/',
-            maxAge: 0
-        });
-
-        res.cookie('refreshToken', '', {
-            httpOnly: true,
-            secure: true,
-            sameSite: 'lax',
-            domain,
-            path: '/api/auth/refresh-token',
-            maxAge: 0
-        });
+        res.cookie('accessToken', '', getCookieOptions(req, 0, '/'));
+        res.cookie('refreshToken', '', getCookieOptions(req, 0, '/'));
+        res.cookie('refreshToken', '', getCookieOptions(req, 0, '/api/auth/refresh-token'));
 
         return res.status(200).json({ success: true, message: 'Sesión cerrada exitosamente.' });
 
